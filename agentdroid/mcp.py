@@ -140,6 +140,11 @@ TOOL_DEFINITIONS = [
                     "default": False,
                     "description": "Include soft-keyboard IME keys in hierarchy (default: False to filter noise).",
                 },
+                "include_systemui": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include Android SystemUI status bar icons (clock, battery, ethernet) in hierarchy (default: False to prevent LLM distractions).",
+                },
             },
         },
     },
@@ -396,10 +401,15 @@ class McpServer:
             vtype = args.get("view_type", "hierarchy")
             max_el = int(args.get("max_elements", 80))
             inc_ime = bool(args.get("include_ime", False))
+            inc_sysui = bool(args.get("include_systemui", False))
             out: dict[str, Any] = {}
 
             if vtype in ("hierarchy", "both"):
-                ui = self.engine.get_screen_data(max_elements=max_el, include_ime=inc_ime)
+                ui = self.engine.get_screen_data(
+                    max_elements=max_el,
+                    include_ime=inc_ime,
+                    include_systemui=inc_sysui,
+                )
                 out["foreground"] = ui.get("foreground")
                 out["display_size"] = ui.get("display_size")
                 out["element_count"] = ui.get("element_count")

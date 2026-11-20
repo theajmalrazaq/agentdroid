@@ -985,6 +985,7 @@ class AccessibilityHelperClient:
         max_elements: int = 80,
         allow_sparse_fallback: bool = True,
         include_ime: bool = False,
+        include_systemui: bool = False,
     ) -> dict[str, Any]:
         """Return compact numbered UI elements for minimal AI agent token consumption."""
         xml_str = ""
@@ -1092,6 +1093,13 @@ class AccessibilityHelperClient:
                     backend = "uiautomator"
                     elements = uia_els
                     self._display_size = uia_disp
+
+        if not include_systemui:
+            is_sysui_app = (fg.get("package") == "com.android.systemui") if fg else False
+            if not is_sysui_app and any(not el.get("systemui") for el in elements):
+                elements = [el for el in elements if not el.get("systemui")]
+                for i, el in enumerate(elements, 1):
+                    el["id"] = i
 
         parts: list[str] = []
         for el in elements:

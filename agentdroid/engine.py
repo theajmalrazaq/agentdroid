@@ -240,9 +240,19 @@ class AndroidEngine:
             return {k: self.render_vars(v) for k, v in val.items()}
         return val
 
-    def get_screen_data(self, *, max_elements: int = 100, include_ime: bool = False) -> dict[str, Any]:
+    def get_screen_data(
+        self,
+        *,
+        max_elements: int = 100,
+        include_ime: bool = False,
+        include_systemui: bool = False,
+    ) -> dict[str, Any]:
         """Capture screen hierarchy and return structured, numbered indexed elements."""
-        ui = self.helper.dump_compact_ui(max_elements=max_elements, include_ime=include_ime)
+        ui = self.helper.dump_compact_ui(
+            max_elements=max_elements,
+            include_ime=include_ime,
+            include_systemui=include_systemui,
+        )
         elements = ui.get("elements") or []
 
         # Build Artemis-style minimal readable list for AI agents
