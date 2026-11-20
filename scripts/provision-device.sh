@@ -153,6 +153,7 @@ adb_s shell '
     settings put secure spell_checker_enabled 0
     settings put secure show_ime_with_hard_keyboard 0
     settings put secure immersive_mode_confirmations confirmed
+    settings put global private_dns_mode off >/dev/null 2>&1 || true
 
     # Cap cached background processes and stop/disable idle headless bloat daemons
     settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true

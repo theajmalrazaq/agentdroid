@@ -442,6 +442,7 @@ class AdbDevice:
             "settings put global package_verifier_enable 0; "
             "settings put global verifier_verify_adb_installs 0; "
             "settings put global heads_up_notifications_enabled 0; "
+            "settings put global private_dns_mode off >/dev/null 2>&1 || true; "
             "settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true; "
             "cmd device_config put activity_manager max_cached_processes 4 >/dev/null 2>&1 || true; "
             "for p in com.android.bluetooth com.android.calendar com.android.providers.calendar "
