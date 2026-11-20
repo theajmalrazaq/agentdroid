@@ -107,8 +107,8 @@ TOOL_DEFINITIONS = [
                 },
                 "clean_after": {
                     "type": "boolean",
-                    "default": False,
-                    "description": "If True, force-stops all opened apps and trims idle background processes + kernel caches to minimize container RAM/CPU.",
+                    "default": True,
+                    "description": "If True (default for AI agents), force-stops all opened apps and trims idle background processes + kernel caches to minimize container RAM/CPU.",
                 },
             },
         },
@@ -381,7 +381,10 @@ class McpServer:
         if name == "mobile_run_workflow":
             from agentdroid.pipeline import CompoundPipeline, PipelineSpec
 
-            spec = PipelineSpec.from_dict(args)
+            args_copy = dict(args)
+            if "clean_after" not in args_copy and "stop_after" not in args_copy:
+                args_copy["clean_after"] = not bool(self.adb.safe_mode)
+            spec = PipelineSpec.from_dict(args_copy)
             if self.adb.safe_mode:
                 spec.safe_mode = True
                 spec.shell_allowlist = list(self.adb.shell_allowlist)
