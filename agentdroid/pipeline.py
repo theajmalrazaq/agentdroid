@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -42,6 +43,7 @@ class PipelineSpec:
     clear_packages: list[str] = field(default_factory=list)
     launch_target: str | None = None  # package, component, or "auto" (launch first installed APK)
     stop_after: bool = False
+    clean_after: bool = False
 
     # General-purpose device state & I/O (files, URLs, clipboard)
     push_files: list[str] = field(default_factory=list)  # "local_path" or "local_path:remote_path"
@@ -106,6 +108,9 @@ class PipelineSpec:
 
         if "notifications" in data and "read_notifications" not in data:
             data["read_notifications"] = bool(data.pop("notifications"))
+
+        if "clean_after" in data:
+            data["clean_after"] = bool(data.pop("clean_after"))
 
         if "clipboard" in data:
             clip = data.pop("clipboard")
@@ -253,7 +258,10 @@ class CompoundPipeline:
                 self.adb.set_clipboard(spec.set_clipboard)
 
             # 4. Install APKs (from local file, URL, or F-Droid query/package) & auto-grant permissions
+            opened_packages: set[str] = set()
             primary_package: str | None = spec.locked_app_package
+            if primary_package:
+                opened_packages.add(primary_package.split("/", 1)[0].strip())
             for apk_src in spec.install_apks:
                 self._log_watch(watch_enabled, f"Installing {apk_src} (auto-granting permissions)...")
                 info: InstalledAppInfo = self.adb.install_apk(
@@ -261,8 +269,10 @@ class CompoundPipeline:
                     grant_permissions=spec.grant_all_permissions,
                 )
                 report["installed_apks"].append(info.to_dict())
-                if info.package and not primary_package:
-                    primary_package = info.package
+                if info.package:
+                    opened_packages.add(info.package.split("/", 1)[0].strip())
+                    if not primary_package:
+                        primary_package = info.package
 
             # 5. Clear app data if requested
             clear_targets = list(spec.clear_packages)
@@ -286,11 +296,13 @@ class CompoundPipeline:
                     )
 
             # 7. Launch app if requested
+            target_launch: str | None = None
             if spec.launch_target:
                 target_launch = (
                     primary_package if spec.launch_target == "auto" else spec.launch_target
                 )
                 if target_launch:
+                    opened_packages.add(target_launch.split("/", 1)[0].strip())
                     self._log_watch(watch_enabled, f"Launching {target_launch}...")
                     launch_res = self.adb.launch_app(target_launch)
                     report["launched_app"] = launch_res
@@ -299,6 +311,8 @@ class CompoundPipeline:
 
             # 8. Open URLs / deep links if requested
             pkg_target = spec.locked_app_package or (target_launch if spec.launch_target and spec.launch_target != "auto" else None)
+            if pkg_target:
+                opened_packages.add(pkg_target.split("/", 1)[0].strip())
             for uri in spec.open_urls:
                 self._log_watch(watch_enabled, f"Opening URI {uri}...")
                 opened = self.adb.open_url(uri, package=pkg_target)
@@ -313,6 +327,10 @@ class CompoundPipeline:
             total_actions = len(spec.ui_actions)
             for idx, act in enumerate(spec.ui_actions, 1):
                 act_type = str(act.get("type") or act.get("cmd") or "").lower()
+                if act_type == "launch" and act.get("package"):
+                    opened_packages.add(str(act["package"]).split("/", 1)[0].strip())
+                elif act_type == "open_url" and act.get("package"):
+                    opened_packages.add(str(act["package"]).split("/", 1)[0].strip())
                 self._log_watch(watch_enabled, f"[Step {idx}] {act_type}: {act}")
                 res = self._execute_ui_action(act_type, act)
                 report["ui_actions_executed"].append({"step": idx, "action": act, "result": res})
@@ -417,15 +435,19 @@ class CompoundPipeline:
             if spec.dump_ui:
                 report["ui_summary"] = self.helper.dump_compact_ui()
 
-            # 21. Optional app stop after task
-            if spec.stop_after and primary_package:
-                self.adb.stop_app(primary_package)
+            # 21. Optional app stop and background cleanup after task
+            if spec.stop_after or spec.clean_after:
+                for pkg in sorted(opened_packages):
+                    self.adb.stop_app(pkg)
+                if spec.clean_after:
+                    report["cleaned_processes"] = self.adb.trim_background_apps()
 
         except Exception as exc:
             report["ok"] = False
             report["errors"].append(str(exc))
         finally:
-            watcher.stop()
+            force_stop_watcher = os.environ.get("AGENTDROID_KEEP_WATCH") != "1"
+            watcher.stop(force=force_stop_watcher)
             self.helper.close()
             report["duration_sec"] = round(time.monotonic() - started, 2)
 

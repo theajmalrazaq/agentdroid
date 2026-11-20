@@ -235,7 +235,7 @@ class LiveWatcher:
             logger.debug("Floating WM hint skipped: %s", exc)
 
     def stop(self, force: bool = False) -> None:
-        if not force and (self.watch or os.environ.get("AGENTDROID_KEEP_WATCH") == "1"):
+        if not force and os.environ.get("AGENTDROID_KEEP_WATCH") == "1":
             return
         proc = self._scrcpy_proc
         if proc is not None and proc.poll() is None:

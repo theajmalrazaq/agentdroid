@@ -264,6 +264,18 @@ class AccessibilityHelperClient:
         with self._input_lock:
             self._close_input_socket()
 
+    def __enter__(self) -> AccessibilityHelperClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _close_input_socket(self) -> None:
         if self._input_rfile is not None:
             try:

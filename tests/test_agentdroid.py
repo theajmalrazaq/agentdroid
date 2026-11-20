@@ -1058,6 +1058,81 @@ class TestUniversalEngineAndRustParity(unittest.TestCase):
                 t.join(timeout=2.0)
 
 
+class TestPerformanceAndLifecycle(unittest.TestCase):
+    def test_pipeline_stop_after_and_clean_after_multi_app_teardown(self) -> None:
+        spec = PipelineSpec(
+            serial="127.0.0.1:5555",
+            launch_target="us.spotco.maps",
+            ui_actions=[{"type": "launch", "package": "net.gsantner.markor"}],
+            stop_after=True,
+            clean_after=True,
+            check_crashes=False,
+            dump_ui=False,
+        )
+        pipeline = CompoundPipeline(spec)
+        pipeline.adb.connect = MagicMock(return_value=True)
+        pipeline.adb.provision_silent = MagicMock(return_value={"provisioned": True})
+        pipeline.adb.launch_app = MagicMock(return_value={"launched": True})
+        pipeline.adb.stop_app = MagicMock()
+        pipeline.adb.trim_background_apps = MagicMock(return_value=["us.spotco.maps", "net.gsantner.markor"])
+        pipeline.helper.close = MagicMock()
+
+        report = pipeline.run()
+        self.assertTrue(report["ok"])
+        stopped_calls = [call.args[0] for call in pipeline.adb.stop_app.call_args_list]
+        self.assertIn("us.spotco.maps", stopped_calls)
+        self.assertIn("net.gsantner.markor", stopped_calls)
+        pipeline.adb.trim_background_apps.assert_called_once()
+        self.assertEqual(report["cleaned_processes"], ["us.spotco.maps", "net.gsantner.markor"])
+        pipeline.helper.close.assert_called_once()
+
+    def test_watcher_stop_terminates_scrcpy_when_watch_true(self) -> None:
+        import os
+        from agentdroid.watcher import LiveWatcher
+
+        watcher = LiveWatcher("127.0.0.1:5555", watch=True)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        watcher._scrcpy_proc = fake_proc
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTDROID_KEEP_WATCH", None)
+            watcher.stop()
+        fake_proc.terminate.assert_called_once()
+        self.assertIsNone(watcher._scrcpy_proc)
+
+    def test_mcp_mobile_clean_device_tool(self) -> None:
+        import json
+        from agentdroid.mcp import McpServer
+
+        server = McpServer()
+        tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+        self.assertIn("mobile_clean_device", tool_names)
+
+        server.adb.trim_background_apps = MagicMock(return_value=["us.spotco.maps", "com.android.bluetooth"])
+        resp = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "mobile_clean_device", "arguments": {"include_system_bloat": True}},
+        })
+        self.assertFalse(resp["result"]["isError"])
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["stopped_packages"], ["us.spotco.maps", "com.android.bluetooth"])
+
+    def test_helper_context_manager_closes_socket(self) -> None:
+        from agentdroid.adb import AdbDevice
+        from agentdroid.helper import AccessibilityHelperClient
+
+        adb = AdbDevice(serial="127.0.0.1:5555")
+        fake_sock = MagicMock()
+        with AccessibilityHelperClient(adb) as helper:
+            helper._input_sock = fake_sock
+        fake_sock.close.assert_called_once()
+        self.assertIsNone(helper._input_sock)
+
+
 if __name__ == "__main__":
     unittest.main()
 

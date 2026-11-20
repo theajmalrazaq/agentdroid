@@ -69,6 +69,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         clear_packages=clear_pkgs,
         launch_target=launch_target,
         stop_after=bool(args.stop_after),
+        clean_after=bool(getattr(args, "clean_after", False)),
         push_files=list(args.push or []),
         pull_files=list(args.pull or []),
         open_urls=list(args.open_url or []),
@@ -225,8 +226,8 @@ def cmd_down(args: argparse.Namespace) -> int:
 def cmd_provision(args: argparse.Namespace) -> int:
     adb = AdbDevice(serial=args.serial)
     prov = adb.provision_silent(force=bool(args.force), quiet=bool(args.json))
-    helper = AccessibilityHelperClient(adb)
-    ping = helper.ping()
+    with AccessibilityHelperClient(adb) as helper:
+        ping = helper.ping()
     out = {
         "ok": bool(prov.get("provisioned")),
         "device": adb.serial,
@@ -362,8 +363,8 @@ def cmd_device(args: argparse.Namespace) -> int:
 
     if act == "clipboard":
         if args.text is not None:
-            helper = AccessibilityHelperClient(adb)
-            helper.action("clipboard", text=args.text)
+            with AccessibilityHelperClient(adb) as helper:
+                helper.action("clipboard", text=args.text)
             adb.set_clipboard(args.text)
             print(json.dumps({"ok": True, "clipboard": args.text}) if args.json else "✅ Clipboard updated")
         else:

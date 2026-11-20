@@ -260,7 +260,12 @@ def _add_run_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--stop-after",
         action="store_true",
-        help="Force-stop the target package when execution finishes.",
+        help="Force-stop all launched packages when execution finishes.",
+    )
+    p.add_argument(
+        "--clean-after",
+        action="store_true",
+        help="Force-stop all launched apps and trim idle background processes when execution finishes to minimize RAM.",
     )
 
     # General-purpose device I/O (files, URLs, clipboard, notifications)
@@ -700,6 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     ai_p.add_argument("--max-steps", type=int, default=10, help="Maximum autonomous decision steps (default: 10).")
     ai_p.add_argument("--launch", metavar="PACKAGE", help="Launch Android package before starting the loop.")
     ai_p.add_argument("--stop-after", action="store_true", help="Force-stop launched app after execution finishes.")
+    ai_p.add_argument("--clean-after", action="store_true", help="Force-stop all apps and trim idle background processes after execution.")
     ai_p.add_argument("--clear-data", action="append", metavar="PACKAGE", help="Clear package data before starting (repeatable).")
     ai_p.add_argument("--key", help="TypeSafe AI API key for api.typesafe.ai (defaults to TYPESAFE_API_KEY env var).")
     ai_p.add_argument("--model", default="jev-latest", help="TypeSafe model identifier (default: jev-latest).")

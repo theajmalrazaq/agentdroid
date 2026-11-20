@@ -140,8 +140,6 @@ def cmd_ai(args: argparse.Namespace) -> int:
                 is_success = True
                 break
 
-        client.close()
-
         if getattr(args, "json", False):
             print(
                 json.dumps(
@@ -158,9 +156,19 @@ def cmd_ai(args: argparse.Namespace) -> int:
 
         return 0 if is_success or len(history) > 0 else 1
     finally:
+        try:
+            client.close()
+        except Exception:
+            pass
         if getattr(args, "stop_after", False) and getattr(args, "launch", None):
             pkg = str(args.launch).split("/")[0]
             adb.stop_app(pkg)
+        if getattr(args, "clean_after", False):
+            adb.trim_background_apps()
+        try:
+            engine.helper.close()
+        except Exception:
+            pass
         if watcher is not None:
             time.sleep(0.5)
             watcher.stop(force=True)

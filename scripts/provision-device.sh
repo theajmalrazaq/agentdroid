@@ -154,6 +154,28 @@ adb_s shell '
     settings put secure show_ime_with_hard_keyboard 0
     settings put secure immersive_mode_confirmations confirmed
 
+    # Cap cached background processes and stop/disable idle headless bloat daemons
+    settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true
+    cmd device_config put activity_manager max_cached_processes 4 >/dev/null 2>&1 || true
+    for bloat_pkg in \
+        com.android.bluetooth \
+        com.android.calendar \
+        com.android.providers.calendar \
+        com.android.cellbroadcastreceiver \
+        com.android.printspooler \
+        com.android.dreams.basic \
+        com.android.wallpaper.livepicker \
+        org.chromium.webview_shell; do
+        am force-stop "$bloat_pkg" >/dev/null 2>&1 || true
+    done
+    for disable_pkg in \
+        com.android.bluetooth \
+        com.android.cellbroadcastreceiver \
+        com.android.printspooler \
+        com.android.dreams.basic; do
+        pm disable-user --user 0 "$disable_pkg" >/dev/null 2>&1 || true
+    done
+
     # Mute all audio streams so the device operates 100% silently
     for stream in 0 1 2 3 4 5; do
         cmd media_session volume --stream "$stream" --set 0 >/dev/null 2>&1 || true

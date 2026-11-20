@@ -442,6 +442,11 @@ class AdbDevice:
             "settings put global package_verifier_enable 0; "
             "settings put global verifier_verify_adb_installs 0; "
             "settings put global heads_up_notifications_enabled 0; "
+            "settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true; "
+            "cmd device_config put activity_manager max_cached_processes 4 >/dev/null 2>&1 || true; "
+            "for p in com.android.bluetooth com.android.calendar com.android.providers.calendar "
+            "com.android.cellbroadcastreceiver com.android.printspooler com.android.dreams.basic "
+            "org.chromium.webview_shell; do am force-stop $p >/dev/null 2>&1 || true; done; "
             "locksettings set-disabled true >/dev/null 2>&1 || true; "
             "wm dismiss-keyguard >/dev/null 2>&1 || true; "
             "cmd audio set-ringer-mode SILENT >/dev/null 2>&1 || true"
@@ -754,11 +759,18 @@ class AdbDevice:
         }
 
     def stop_app(self, package: str) -> None:
-        self.shell(f"am force-stop {package}")
+        clean_pkg = package.split("/", 1)[0].strip()
+        if clean_pkg:
+            self.shell(f"am force-stop {clean_pkg}")
 
-    def trim_background_apps(self, keep_packages: set[str] | None = None) -> list[str]:
+    def trim_background_apps(
+        self,
+        keep_packages: set[str] | None = None,
+        *,
+        include_system_bloat: bool = True,
+    ) -> list[str]:
         """Force-stop background 3rd-party apps and reclaim kernel memory to keep CPU/RAM near zero."""
-        keep = set(keep_packages or set())
+        keep = {p.split("/", 1)[0].strip() for p in (keep_packages or set()) if p}
         keep.update({
             "com.android.systemui",
             "com.android.launcher3",
@@ -766,12 +778,25 @@ class AdbDevice:
             "com.artemis.helper",
         })
         third_party = self.list_third_party_packages()
-        stopped: list[str] = []
-        for pkg in sorted(third_party):
-            if pkg not in keep:
-                self.shell(f"am force-stop {pkg}")
-                stopped.append(pkg)
-        self.shell("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true")
+        stopped: list[str] = [pkg for pkg in sorted(third_party) if pkg not in keep]
+        bloat_targets = [
+            pkg
+            for pkg in (
+                "org.chromium.webview_shell",
+                "com.android.calendar",
+                "com.android.providers.calendar",
+                "com.android.bluetooth",
+                "com.android.contacts",
+                "com.android.printspooler",
+                "com.android.dreams.basic",
+            )
+            if include_system_bloat and pkg not in keep
+        ]
+        all_targets = stopped + [p for p in bloat_targets if p not in stopped]
+        cmds = [f"am force-stop {pkg} >/dev/null 2>&1 || true" for pkg in all_targets]
+        cmds.append("am kill-all >/dev/null 2>&1 || true")
+        cmds.append("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true")
+        self.shell("; ".join(cmds), timeout=20.0)
         return stopped
 
     # ------------------------------------------------------------------ #
@@ -858,7 +883,10 @@ class AdbDevice:
         try:
             from agentdroid.helper import AccessibilityHelperClient
             helper = AccessibilityHelperClient(self)
-            res = helper.action("get_clipboard")
+            try:
+                res = helper.action("get_clipboard")
+            finally:
+                helper.close()
             if res.get("success") and res.get("clipboard") is not None:
                 val = str(res["clipboard"]).strip()
                 if val:
@@ -886,7 +914,10 @@ class AdbDevice:
         try:
             from agentdroid.helper import AccessibilityHelperClient
             helper = AccessibilityHelperClient(self)
-            res = helper.action("clipboard", text=text)
+            try:
+                res = helper.action("clipboard", text=text)
+            finally:
+                helper.close()
             if res.get("success"):
                 self.shell(f"echo -n '{safe}' > /sdcard/.agentdroid_clip 2>/dev/null || true")
                 return True

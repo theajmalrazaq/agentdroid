@@ -100,6 +100,16 @@ TOOL_DEFINITIONS = [
                     "default": False,
                     "description": "If True, opens the live floating simulator overlay window for user viewing.",
                 },
+                "stop_after": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If True, force-stops all launched/opened applications after the workflow completes.",
+                },
+                "clean_after": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If True, force-stops all opened apps and trims idle background processes + kernel caches to minimize container RAM/CPU.",
+                },
             },
         },
     },
@@ -270,6 +280,25 @@ TOOL_DEFINITIONS = [
         "name": "mobile_diagnose",
         "description": "Diagnose ADB connection status, root access, silent provisioner, and accessibility helper reachability.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "mobile_clean_device",
+        "description": "Force-stop idle background applications, terminate headless Android bloat daemons, and reclaim container RAM/CPU.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keep_packages": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of package names to keep alive (system UI, launcher, IME, and Artemis helper are always preserved).",
+                },
+                "include_system_bloat": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to force-stop idle headless daemons (Bluetooth, calendar, print spooler, webview shell).",
+                },
+            },
+        },
     },
 ]
 
@@ -498,39 +527,51 @@ class McpServer:
                 indent=2,
             )
 
+        if name == "mobile_clean_device":
+            keep = set(args.get("keep_packages") or [])
+            inc_bloat = bool(args.get("include_system_bloat", True))
+            stopped = self.adb.trim_background_apps(
+                keep_packages=keep,
+                include_system_bloat=inc_bloat,
+            )
+            return json.dumps({"ok": True, "stopped_packages": stopped}, indent=2, ensure_ascii=False)
+
         raise ValueError(f"Unknown tool '{name}'")
 
     def run_stdio(self) -> None:
         """Run MCP stdio JSON-RPC loop reading from stdin and writing to stdout."""
-        # Ensure stdout is unbuffered utf-8
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-
-            # Support Content-Length prefix if present
-            if line.startswith("Content-Length:"):
-                # Read header and empty line
-                try:
-                    length = int(line.split(":", 1)[1].strip())
-                    sys.stdin.readline()  # consume empty line
-                    raw_data = sys.stdin.read(length)
-                    req = json.loads(raw_data)
-                except (ValueError, json.JSONDecodeError) as exc:
-                    logger.debug("Skipping malformed Content-Length MCP frame: %s", exc)
-                    continue
-            else:
-                try:
-                    req = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    logger.debug("Skipping malformed JSON-RPC line: %s", exc)
+        try:
+            # Ensure stdout is unbuffered utf-8
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
                     continue
 
-            resp = self.handle_request(req)
-            if resp is not None:
-                out_bytes = json.dumps(resp, ensure_ascii=False) + "\n"
-                sys.stdout.write(out_bytes)
-                sys.stdout.flush()
+                # Support Content-Length prefix if present
+                if line.startswith("Content-Length:"):
+                    # Read header and empty line
+                    try:
+                        length = int(line.split(":", 1)[1].strip())
+                        sys.stdin.readline()  # consume empty line
+                        raw_data = sys.stdin.read(length)
+                        req = json.loads(raw_data)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        logger.debug("Skipping malformed Content-Length MCP frame: %s", exc)
+                        continue
+                else:
+                    try:
+                        req = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        logger.debug("Skipping malformed JSON-RPC line: %s", exc)
+                        continue
+
+                resp = self.handle_request(req)
+                if resp is not None:
+                    out_bytes = json.dumps(resp, ensure_ascii=False) + "\n"
+                    sys.stdout.write(out_bytes)
+                    sys.stdout.flush()
+        finally:
+            self.engine.helper.close()
 
 
 def install_mcp_config(target_agent: str = "all") -> dict[str, list[str]]:
