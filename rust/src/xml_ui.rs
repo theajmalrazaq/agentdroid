@@ -476,11 +476,17 @@ pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&
         let sysui_penalty = if el.systemui { -60 } else { 0 };
 
         let candidate_fields: Vec<(&str, i32)> = match mode {
-            "id" => el
-                .resource_id
-                .as_deref()
-                .map(|s| vec![(s, 3)])
-                .unwrap_or_default(),
+            "id" => {
+                let mut v = Vec::new();
+                if let Some(ref s) = el.resource_id {
+                    v.push((s.as_str(), 5));
+                    if let Some(pos) = s.rfind('/') {
+                        v.push((&s[pos + 1..], 5));
+                    }
+                }
+                v.push((el.label.as_str(), 3));
+                v
+            }
             "text" => {
                 let mut v = vec![(el.label.as_str(), 4)];
                 if let Some(ref ft) = el.full_text {

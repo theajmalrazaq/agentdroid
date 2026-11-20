@@ -444,6 +444,15 @@ class AndroidEngine:
                     v = str(el.get(field) or "").strip()
                     if v and v not in texts:
                         texts.append(v)
+                cls_name = el.get("class", "View")
+                lbl = el.get("label", "")
+                rid = el.get("resource_id", "")
+                fmt_line = f"[#{el.get('id', 0)}] | {cls_name}: '{lbl}'" + (f" | ID: {rid}" if rid else "")
+                if fmt_line not in texts:
+                    texts.append(fmt_line)
+            full_fmt = str(ui.get("formatted_text") or "").strip()
+            if full_fmt and full_fmt not in texts:
+                texts.append(full_fmt)
             rx = re.compile(pattern, re.IGNORECASE)
             matches: list[str] = []
             for txt in texts:

@@ -189,7 +189,9 @@ def select_ui_element(elements: list[dict[str, Any]], selector: str) -> dict[str
         sysui_penalty = -60 if el.get("systemui") else 0
 
         if mode == "id":
-            fields = [(str(el.get("resource_id") or ""), 5)]
+            res_id = str(el.get("resource_id") or "")
+            short_id = res_id.split("/")[-1] if "/" in res_id else res_id
+            fields = [(res_id, 5), (short_id, 5), (str(el.get("label") or ""), 3)]
         elif mode == "text":
             fields = [
                 (str(el.get("label") or ""), 4),

@@ -65,10 +65,10 @@ This repository provides a **silent, general-purpose Android computer** (powered
    - **Default Redroid Utilities Reference** (bundled lightweight apps for standard workflows):
      - **Google Maps / Navigation**: `us.spotco.maps` (GMaps WV wrapper). Open directions directly via intent:
        `--launch us.spotco.maps --open-url "https://www.google.com/maps/dir/<Origin>/<Destination>"` (avoids heavy Play Services / proprietary client).
-     - **Notes & Markdown**: `net.gsantner.markor` (Markor). Main screen: FAB `#fab_add_new_item` -> file name `#new_file_dialog__name` -> `click:btn:OK` -> editor `#document__fragment__edit__highlighting_editor` -> save `#action_save` -> preview `#action_preview`.
+     - **Calculator**: `org.fossify.math`. Keypad: `#btn_0`..`#btn_9`, `#btn_plus`, `#btn_minus`, `#btn_multiply`, `#btn_divide`, `#btn_equals`, result text in `#result` or `capture:<var>=([0-9.,]+)`.
+     - **Notes & Markdown**: `net.gsantner.markor` (Markor). Main screen: FAB `#fab_add_new_item` -> file name `#new_file_dialog__name` -> `hide-keyboard` -> `click:OK` -> editor `#document__fragment__edit__highlighting_editor` -> save `#action_save` -> preview `#action_preview`.
      - **Web Browser**: `de.baumann.browser` (FOSS Browser).
      - **Media Player**: `org.videolan.vlc` (VLC).
-     - **Calculator**: `org.fossify.math`.
 
 8. **ONE-SHOT CROSS-APP DATA EXTRACTION (`capture:` -> `{{var}}`)**
    - When asked to "Check X in App A and save it in App B", do **NOT** split into multiple LLM turns. Run **ONE** `mobile_run_workflow` or `agentdroid` call:
