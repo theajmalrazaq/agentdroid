@@ -11,15 +11,12 @@ description: General-purpose silent Android computer for AI agents (Redroid + Ar
 
 ## HARD OPERATING RULES (NON-NEGOTIABLE)
 
-1. **ONE-SHOT DIRECT EXECUTION — NEVER CREATE SCRIPTS**
-   - **FORBIDDEN**: Creating `.py` or `.sh` wrapper scripts (`run_task.py`, `tmp.sh`, `python3 -c "..."`), calling `AndroidEngine`/`AdbDevice` from throwaway code, or ping-ponging `dump -> tap -> dump -> type` across multiple turns.
-   - **ONLY EXCEPTION**: Write Python/shell code only if the user explicitly asks to develop or test repository code. For **driving Android**, always execute in **one shot**:
-     - **MCP primary:** `mobile_run_workflow(...)` with ordered `do=[...]` steps, `open_url`, `push`, `pull`, `assert_text`.
-     - **CLI primary:** One `agentdroid --headless --launch <pkg> -d "..." -d "..." --assert-text "..." --json` call (or `agentdroid ai "<goal>" --launch <pkg> --json` for closed-loop dynamic navigation).
-   - **EXECUTION STRATEGY**:
-     - **For deterministic or known app flows**: `agy cli` / MCP **One-Shot Compound Execution** (`mobile_run_workflow` or `agentdroid -d ...`) is the fastest path (~1.3 s execution, 0 extra LLM turns).
-     - **For unknown, branching, or dynamic UIs**: **TypeSafe JEV** (`agentdroid ai`) provides sub-second closed-loop recalibration per step, but requires an active TypeSafe API key (`TYPESAFE_API_KEY`).
-   - **UNKNOWN UI CAP (`<= 2` calls max):** If targets are unknown, run **at most one** `mobile_get_device_state(view_type="hierarchy")` / `agentdroid ui dump --json`, inspect all IDs/labels, then finish the entire remaining task in **one** compound shot.
+1. **ONE-SHOT DIRECT EXECUTION — TRANSLATE NATURAL LANGUAGE TO 1 COMPOUND CALL**
+   - **FORBIDDEN**: Splitting tasks into multiple LLM turns (e.g. running App A in turn 1, probing in turn 2, running App B in turn 3). Never ping-pong `dump -> tap -> dump -> type`.
+   - **MANDATORY**: When the user describes ANY workflow in plain English (e.g. "Check Maps for route, calculate in Calculator, and save in Markor note"), compile the ENTIRE sequence of apps into **ONE SINGLE `mobile_run_workflow(...)` call** using `launch:`, `capture:`, `{{var}}`, `fill:`, `click:`.
+   - **LIVE WATCH WINDOW**: If the user asks to see/watch the phone or says "open watch window", pass `"watch": true` inside `mobile_run_workflow(...)` — DO NOT run bash `agentdroid watch` separately.
+   - **MCP primary:** `mobile_run_workflow(...)` with ordered `do=[...]` steps chaining apps via `launch:<pkg>`, `capture:<var>=<regex>`, `{{var}}`, and `click:`.
+   - **CLI primary:** `agentdroid -d "..." -d "..."`.
 
 2. **SINGLE-CALL CROSS-APP FLOW (`capture:` + `{{var}}` + `if-visible:`)**
    - **CROSS-APP WORKFLOWS (Read X from App A → Write X into App B)**: Execute in **ONE compound call** using `-d "capture:<var>=<regex>"` (or `capture-all:`) + `{{var}}` substitution into later `append:` / `type:` / `fill:` steps (`0` mid-task LLM turns).
@@ -72,6 +69,41 @@ description: General-purpose silent Android computer for AI agents (Redroid + Ar
 - `tap:x,y` / `tap_pct:x%,y%` / `sleep:<seconds>`
 
 ---
+
+## One-Shot Multi-App Compound Execution Example (Maps ➔ Calculator ➔ Markor)
+
+Translate any multi-app user request into **ONE SINGLE MCP CALL**:
+
+```json
+// One-shot execution of: "Check route in Maps, calculate fuel in Calculator, save note in Markor"
+mobile_run_workflow({
+  "watch": true,
+  "launch": "us.spotco.maps",
+  "open_url": "https://www.google.com/maps/dir/Islamabad/Lahore",
+  "do": [
+    "wait-any:Driving Mode|2h|4 hr|Route@15",
+    "capture:duration=(?:Driving Mode\\s*)?(\\d+\\s*(?:h|hr|min)\\s*\\d*\\s*m?)",
+    "launch:org.fossify.math",
+    "wait-text:result@5",
+    "click:btn_3", "click:btn_8", "click:btn_0",
+    "click:btn_divide", "click:btn_1", "click:btn_5",
+    "click:btn_multiply", "click:btn_2", "click:btn_8", "click:btn_0",
+    "click:btn_equals",
+    "capture:fuel=([0-9.,]+)",
+    "launch:net.gsantner.markor",
+    "wait-text:fab_add_new_item@5",
+    "click:fab_add_new_item",
+    "fill:new_file_dialog__name=Roadtrip_Plan",
+    "hide-keyboard",
+    "click:OK",
+    "wait-text:document__fragment__edit__highlighting_editor@5",
+    "fill:document__fragment__edit__highlighting_editor=# Roadtrip Plan\\n\\n- Duration: {{duration}}\\n- Fuel: {{fuel}} PKR",
+    "click:action_save",
+    "click:action_preview",
+    "wait-stable"
+  ]
+})
+```
 
 ## One-Shot Cross-App Compound Execution Example (Google Maps ➔ Markor Note)
 

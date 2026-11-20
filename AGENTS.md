@@ -9,16 +9,13 @@ This repository provides a **silent, general-purpose Android computer** (powered
 
 ## HARD OPERATING RULES (NON-NEGOTIABLE)
 
-1. **ONE-SHOT DIRECT EXECUTION — NEVER CREATE SCRIPTS**
-   - **FORBIDDEN**: Creating throwaway `.py` / `.sh` scripts (e.g. `solve.py`, `run_flow.sh`), writing inline `python3 -c "..."` importing `AndroidEngine` / `AdbDevice` / `CompoundPipeline`, writing ADB shell loops, or splitting a workflow into 5–15 ping-pong turns (`dump -> click -> dump -> type`).
-   - **ONLY EXCEPTION**: Write Python/shell code ONLY if the user explicitly asks you to implement or modify repository source code, tests, or benchmarks. For **performing any Android task**, execute directly via native tools/CLI.
+1. **ONE-SHOT DIRECT EXECUTION — TRANSLATE NATURAL LANGUAGE TO 1 COMPOUND CALL**
+   - **FORBIDDEN**: Splitting tasks into multiple LLM turns (e.g. opening App A in turn 1, checking state in turn 2, opening App B in turn 3). Never ping-pong across turns.
+   - **MANDATORY**: When the user describes ANY workflow in natural conversational language (e.g. "Check Maps for route, calculate fuel in Calculator, and save in Markor note"), compile the ENTIRE sequence of apps into **ONE SINGLE `mobile_run_workflow(...)` call** using `launch:`, `capture:`, `{{var}}`, `fill:`, `click:`.
+   - **LIVE WATCH WINDOW**: If the user asks to see/watch the phone or says "open watch window", pass `"watch": true` inside `mobile_run_workflow(...)` — DO NOT run bash `agentdroid watch` separately.
    - **PRIMARY EXECUTION PATH (1 call):**
-     - **Via MCP:** Call `mobile_run_workflow(...)` with full `launch` / `open_url` / ordered `do=[...]` steps / `assert_text` in **one call**.
-     - **Via CLI:** Run **one** `agentdroid --headless` command chaining `-d` flags (`wait-any:`, `if-visible:`, `fill:`, `capture:`, `{{var}}`, `--assert-text`, `--json`), or `agentdroid ai "<goal>" --launch <pkg> --json` when autonomous visual/dynamic UI exploration is needed.
-   - **EXECUTION STRATEGY**:
-     - **For deterministic or known app flows**: `agy cli` / MCP **One-Shot Compound Execution** (`mobile_run_workflow` or `agentdroid -d ...`) is the fastest path (~1.3 s execution, 0 extra LLM turns).
-     - **For unknown, branching, or dynamic UIs**: **TypeSafe JEV** (`agentdroid ai`) provides sub-second closed-loop recalibration per step, but requires an active TypeSafe API key (`TYPESAFE_API_KEY`).
-   - **UNKNOWN UI CAP (`<= 2` calls max):** If screen selectors are completely unknown, do **at most one** `mobile_get_device_state(view_type="hierarchy")` (or `agentdroid ui dump --json`), read every control ID/label, and immediately finish the entire workflow in **one** compound call.
+     - **Via MCP:** Call `mobile_run_workflow(...)` with full `launch`, `open_url`, ordered `do=[...]` steps (chaining apps with `launch:<pkg>`), `watch: true` (if requested), and `assert_text` in **one call**.
+     - **Via CLI:** Run **one** `agentdroid -d ...` call.
 
    **Bad (Forbidden):**
    - Writing `/tmp/do_task.py` with `AndroidEngine(adb)` or running 6 separate `agentdroid tap` calls.
