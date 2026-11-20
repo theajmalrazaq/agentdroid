@@ -60,9 +60,9 @@ This repository provides a **silent, general-purpose Android computer** (powered
      - **Direct APK or URL**: Pass `install: ["https://example.com/app.apk"]` or local path.
      - **Web App / Deep Link Fallback**: If an app is proprietary or uninstalled without an APK, open its mobile web app or intent directly via `open_url: "https://..."` or `--open-url "https://..."`.
    - **Default Redroid Utilities Reference** (bundled lightweight apps for standard workflows):
-     - **Google Maps / Navigation**: `us.spotco.maps` (GMaps WV wrapper). Open directions directly via intent:
-       `--launch us.spotco.maps --open-url "https://www.google.com/maps/dir/<Origin>/<Destination>"` (avoids heavy Play Services / proprietary client).
-     - **Calculator**: `org.fossify.math`. Keypad: `#btn_0`..`#btn_9`, `#btn_plus`, `#btn_minus`, `#btn_multiply`, `#btn_divide`, `#btn_equals`, result text in `#result` or `capture:<var>=([0-9.,]+)`.
+     - **Google Maps / Navigation**: Open directions directly in browser for rich interactive accessibility:
+       `--launch de.baumann.browser --open-url "https://www.google.com/maps/dir/<Origin>/<Destination>"` (renders accessible `Driving Mode <time>` nodes; self-heals any app chooser with `-d "if-visible:No apps->key:BACK"` and `-d "if-visible:Stay on web->click:Stay on web"`).
+     - **Calculator**: `org.fossify.math`. Keypad: `#btn_0`..`#btn_9`, `#btn_plus`, `#btn_minus`, `#btn_multiply`, `#btn_divide`, `#btn_equals`, result text in `#result`. Scoped extraction via `capture:fuel@result=([0-9.,]+)` or general `capture:fuel=([0-9.,]+)`.
      - **Notes & Markdown**: `net.gsantner.markor` (Markor). Main screen: FAB `#fab_add_new_item` -> file name `#new_file_dialog__name` -> `hide-keyboard` -> `click:OK` -> editor `#document__fragment__edit__highlighting_editor` -> save `#action_save` -> preview `#action_preview`.
      - **Web Browser**: `de.baumann.browser` (FOSS Browser).
      - **Media Player**: `org.videolan.vlc` (VLC).
@@ -72,17 +72,20 @@ This repository provides a **silent, general-purpose Android computer** (powered
    ```python
    # Example: Read Google Maps route time and write directly into a new Markor note
    mobile_run_workflow(
-       launch="us.spotco.maps",
+       launch="de.baumann.browser",
        open_url="https://www.google.com/maps/dir/Faisalabad/Lahore",
        do=[
-           "wait-any:Driving Mode|2h|Route",
+           "wait-any:Driving Mode|Stay on web|No apps@15",
+           "if-visible:No apps->key:BACK",
+           "if-visible:Stay on web->click:Stay on web",
+           "wait-any:Driving Mode|2h|Route@10",
            "capture:duration=(?:Driving Mode\\s*)?(\\d+\\s*(?:h|hr|min)\\s*\\d*\\s*m?)",
            "launch:net.gsantner.markor",
            "click:fab_add_new_item",
            "fill:new_file_dialog__name=trip_summary",
+           "hide-keyboard",
            "click:OK",
            "fill:document__fragment__edit__highlighting_editor=Faisalabad to Lahore: {{duration}}",
-           "hide-keyboard",
            "click:action_save",
            "click:action_preview",
            "wait-stable"
@@ -116,7 +119,7 @@ Native MCP tools:
 - `fill:<selector>=<text>`
 - `type:<text>` / `append:<text>` (supports `{{var}}`)
 - `wait-text:<text>` / `wait-any:<a|b|c>` / `wait-gone:<text>` / `wait-stable`
-- `capture:<var>=<regex>` / `capture-all:<var>=<regex>` (extract text into `{{var}}`)
+- `capture:<var>=<regex>` / `capture:<var>@<selector>=<regex>` / `capture:<selector>-><var>=<regex>` / `capture-all:<var>=<regex>` (extract text into `{{var}}`)
 - `open-url:<uri>` / `launch:<pkg>` / `shell:<cmd>`
 - `scroll:down|up|left|right` / `scroll-to:<text>` (scaled dynamically to device resolution)
 - `key:HOME|BACK|ENTER|TAB|ESCAPE` / `hide-keyboard` / `dismiss`

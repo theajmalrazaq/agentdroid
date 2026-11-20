@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from agentdroid.adb import AdbDevice
-from agentdroid.helper import AccessibilityHelperClient
+from agentdroid.helper import AccessibilityHelperClient, select_ui_element
 
 logger = logging.getLogger(__name__)
 
@@ -184,13 +184,39 @@ def parse_do_step(step_str: str) -> dict[str, Any]:
     if v in ("capture", "extract"):
         if "=" not in arg:
             raise ValueError(f"{v} requires 'VAR=REGEX', got {raw!r}")
-        var_name, pattern = arg.split("=", 1)
-        return {"type": "capture", "var": var_name.strip(), "pattern": pattern, "all": False}
+        left, pattern = arg.split("=", 1)
+        selector = None
+        if "->" in left:
+            selector, var_name = left.split("->", 1)
+        elif "@" in left:
+            var_name, selector = left.split("@", 1)
+        else:
+            var_name = left
+        return {
+            "type": "capture",
+            "var": var_name.strip(),
+            "pattern": pattern,
+            "selector": selector.strip() if selector else None,
+            "all": False,
+        }
     if v in ("capture-all", "capture_all", "extract-all", "extract_all"):
         if "=" not in arg:
             raise ValueError(f"{v} requires 'VAR=REGEX', got {raw!r}")
-        var_name, pattern = arg.split("=", 1)
-        return {"type": "capture", "var": var_name.strip(), "pattern": pattern, "all": True}
+        left, pattern = arg.split("=", 1)
+        selector = None
+        if "->" in left:
+            selector, var_name = left.split("->", 1)
+        elif "@" in left:
+            var_name, selector = left.split("@", 1)
+        else:
+            var_name = left
+        return {
+            "type": "capture",
+            "var": var_name.strip(),
+            "pattern": pattern,
+            "selector": selector.strip() if selector else None,
+            "all": True,
+        }
     if v == "swipe":
         pts = [float(p.strip()) for p in arg.split(",") if p.strip()]
         return {
@@ -447,22 +473,36 @@ class AndroidEngine:
             var_name = str(act["var"])
             pattern = str(act["pattern"])
             capture_all = bool(act.get("all", False))
+            target_selector = act.get("selector")
             ui = self.helper.dump_compact_ui(max_elements=120)
-            texts: list[str] = []
-            for el in ui.get("elements") or []:
+            elements = ui.get("elements") or []
+
+            if target_selector:
+                el = select_ui_element(elements, target_selector)
+                if not el:
+                    return {"success": False, "var": var_name, "error": f"Element {target_selector!r} not found for capture"}
+                elements = [el]
+
+            raw_texts: list[str] = []
+            debug_texts: list[str] = []
+            for el in elements:
                 for field in ("full_text", "label", "desc"):
                     v = str(el.get(field) or "").strip()
-                    if v and v not in texts:
-                        texts.append(v)
+                    if v and v not in raw_texts:
+                        raw_texts.append(v)
                 cls_name = el.get("class", "View")
                 lbl = el.get("label", "")
                 rid = el.get("resource_id", "")
-                fmt_line = f"[#{el.get('id', 0)}] | {cls_name}: '{lbl}'" + (f" | ID: {rid}" if rid else "")
-                if fmt_line not in texts:
-                    texts.append(fmt_line)
+                fmt_line = f"{cls_name}: '{lbl}'" + (f" | ID: {rid}" if rid else "")
+                if fmt_line not in debug_texts:
+                    debug_texts.append(fmt_line)
+
+            # Prioritize raw visible screen text; fallback to debug lines only if no raw text matches
+            texts = raw_texts + [t for t in debug_texts if t not in raw_texts]
             full_fmt = str(ui.get("formatted_text") or "").strip()
             if full_fmt and full_fmt not in texts:
                 texts.append(full_fmt)
+
             rx = re.compile(pattern, re.IGNORECASE)
             matches: list[str] = []
             for txt in texts:

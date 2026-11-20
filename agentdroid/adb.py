@@ -1026,6 +1026,8 @@ class AdbDevice:
         fatal_exceptions: list[str] = []
         native_tombstones: list[str] = []
         for line in raw_crash.splitlines():
+            if "com.android.commands.uiautomator" in line or "uiautomator.core" in line:
+                continue
             if package_filter and package_filter not in line and "FATAL EXCEPTION" not in line:
                 continue
             if "FATAL EXCEPTION" in line or "AndroidRuntime: Process:" in line or " Caused by:" in line:

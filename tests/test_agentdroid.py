@@ -888,6 +888,14 @@ class TestUniversalEngineAndRustParity(unittest.TestCase):
         )
         self.assertEqual(parse_do_step("wait-gone:Spinner"), {"type": "wait_gone", "text": "Spinner"})
         self.assertEqual(parse_do_step("hide-keyboard"), {"type": "hide_keyboard"})
+        self.assertEqual(
+            parse_do_step("capture:fuel@result=([0-9.,]+)"),
+            {"type": "capture", "var": "fuel", "selector": "result", "pattern": "([0-9.,]+)", "all": False},
+        )
+        self.assertEqual(
+            parse_do_step("capture:result->fuel=([0-9.,]+)"),
+            {"type": "capture", "var": "fuel", "selector": "result", "pattern": "([0-9.,]+)", "all": False},
+        )
 
         spec = PipelineSpec.from_dict(
             {

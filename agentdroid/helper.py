@@ -1019,7 +1019,7 @@ class AccessibilityHelperClient:
                     headers={"X-Artemis-Token": self._token},
                     method="GET",
                 )
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
                     xml_str = resp.read().decode("utf-8", errors="replace")
             except (OSError, urllib.error.URLError, RuntimeError) as exc:
                 logger.debug("Helper /hierarchy.xml request failed: %s", exc)
@@ -1029,7 +1029,12 @@ class AccessibilityHelperClient:
             fg = self.adb.foreground_app()
 
         if not xml_str or ("<hierarchy" not in xml_str and "<displays" not in xml_str):
-            if not allow_sparse_fallback:
+            # Prioritize fast_dump: works alongside Artemis and is 50x faster than legacy uiautomator
+            fast_xml = self._fast_dump_xml()
+            if fast_xml:
+                backend = "fast_dump"
+                xml_str = fast_xml
+            elif not allow_sparse_fallback:
                 return {
                     "backend": "helper",
                     "foreground": fg,
@@ -1037,8 +1042,9 @@ class AccessibilityHelperClient:
                     "element_count": 0,
                     "elements": [],
                 }
-            backend = "uiautomator"
-            xml_str = self._dump_uiautomator_xml()
+            else:
+                backend = "uiautomator"
+                xml_str = self._dump_uiautomator_xml()
 
         elements, non_sysui_count, has_systemui, disp_size, parse_error = self._parse_hierarchy_xml(
             xml_str, max_elements, include_ime=include_ime

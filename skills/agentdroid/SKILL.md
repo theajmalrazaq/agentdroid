@@ -62,7 +62,7 @@ description: General-purpose silent Android computer for AI agents (Redroid + Ar
 - `fill:<selector>=<text>` / `type:<text>` / `append:<text>`
 - `wait-text:<text>[@sec]` / `wait-any:<a|b|c>[@sec]` / `wait-gone:<text>[@sec]` / `wait-stable[@sec]` / `wait-change[@sec]`
 - `if-visible:<needle>-><verb:arg>` / `if-missing:<needle>-><verb:arg>`
-- `capture:<var>=<regex>` / `capture-all:<var>=<regex>` *(inject via `{{var}}`)*
+- `capture:<var>=<regex>` / `capture:<var>@<selector>=<regex>` / `capture:<selector>-><var>=<regex>` / `capture-all:<var>=<regex>` *(inject via `{{var}}`)*
 - `open-url:<uri>` / `launch:<pkg>` / `shell:<cmd>`
 - `scroll:down|up|left|right` / `scroll-to:<text>` *(scales dynamically to screen resolution)*
 - `key:HOME|BACK|ENTER|TAB|ESCAPE` / `hide-keyboard` / `dismiss`
@@ -78,10 +78,13 @@ Translate any multi-app user request into **ONE SINGLE MCP CALL**:
 // One-shot execution of: "Check route in Maps, calculate fuel in Calculator, save note in Markor"
 mobile_run_workflow({
   "watch": true,
-  "launch": "us.spotco.maps",
+  "launch": "de.baumann.browser",
   "open_url": "https://www.google.com/maps/dir/Islamabad/Lahore",
   "do": [
-    "wait-any:Driving Mode|2h|4 hr|Route@15",
+    "wait-any:Driving Mode|Stay on web|No apps@15",
+    "if-visible:No apps->key:BACK",
+    "if-visible:Stay on web->click:Stay on web",
+    "wait-any:Driving Mode|4h|3h@10",
     "capture:duration=(?:Driving Mode\\s*)?(\\d+\\s*(?:h|hr|min)\\s*\\d*\\s*m?)",
     "launch:org.fossify.math",
     "wait-text:result@5",
@@ -89,7 +92,7 @@ mobile_run_workflow({
     "click:btn_divide", "click:btn_1", "click:btn_5",
     "click:btn_multiply", "click:btn_2", "click:btn_8", "click:btn_0",
     "click:btn_equals",
-    "capture:fuel=([0-9.,]+)",
+    "capture:fuel@result=([0-9.,]+)",
     "launch:net.gsantner.markor",
     "wait-text:fab_add_new_item@5",
     "click:fab_add_new_item",
@@ -97,7 +100,7 @@ mobile_run_workflow({
     "hide-keyboard",
     "click:OK",
     "wait-text:document__fragment__edit__highlighting_editor@5",
-    "fill:document__fragment__edit__highlighting_editor=# Roadtrip Plan\\n\\n- Duration: {{duration}}\\n- Fuel: {{fuel}} PKR",
+    "fill:document__fragment__edit__highlighting_editor=# Roadtrip Plan\\n\\n- Route: Islamabad to Lahore\\n- Duration: {{duration}}\\n- Fuel: {{fuel}} PKR",
     "click:action_save",
     "click:action_preview",
     "wait-stable"
@@ -110,18 +113,22 @@ mobile_run_workflow({
 ```bash
 # Execute in ONE shot: read travel duration from Maps and save directly into a new Markor note
 agentdroid run --headless \
-  --launch "us.spotco.maps" \
+  --launch "de.baumann.browser" \
   --open-url "https://www.google.com/maps/dir/Faisalabad/Lahore" \
-  -d "wait-any:Driving Mode|2h|Route" \
+  -d "wait-any:Driving Mode|Stay on web|No apps@15" \
+  -d "if-visible:No apps->key:BACK" \
+  -d "if-visible:Stay on web->click:Stay on web" \
+  -d "wait-any:Driving Mode|2h|Route@10" \
   -d "capture:duration=(?:Driving Mode\\s*)?(\\d+\\s*(?:h|hr|min)\\s*\\d*\\s*m?)" \
   -d "launch:net.gsantner.markor" \
   -d "click:fab_add_new_item" \
   -d "fill:new_file_dialog__name=faisalabad_lahore_trip" \
-  -d "click:btn:OK" \
-  -d "fill:document__fragment__edit__highlighting_editor=Faisalabad to Lahore: {{duration}} via M-3 Motorway" \
   -d "hide-keyboard" \
+  -d "click:OK" \
+  -d "fill:document__fragment__edit__highlighting_editor=Faisalabad to Lahore: {{duration}} via M-3 Motorway" \
   -d "click:action_save" \
   -d "click:action_preview" \
   -d "wait-stable" \
+  --clean-after \
   --json
 ```
