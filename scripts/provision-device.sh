@@ -176,6 +176,14 @@ adb_s shell '
         pm disable-user --user 0 "$disable_pkg" >/dev/null 2>&1 || true
     done
 
+    # Demote SCHED_FIFO real-time threads (surfaceflinger, composer, lmkd) to SCHED_OTHER
+    # to prevent Android graphics from preempting the host desktop/window manager (Hyprland/Sway/X11)
+    for rt_proc in surfaceflinger composer lmkd; do
+        for pid in $(pgrep -f "$rt_proc" 2>/dev/null); do
+            chrt -o -p "$pid" 0 >/dev/null 2>&1 || true
+        done
+    done
+
     # Mute all audio streams so the device operates 100% silently
     for stream in 0 1 2 3 4 5; do
         cmd media_session volume --stream "$stream" --set 0 >/dev/null 2>&1 || true

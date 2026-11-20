@@ -447,6 +447,7 @@ class AdbDevice:
             "for p in com.android.bluetooth com.android.calendar com.android.providers.calendar "
             "com.android.cellbroadcastreceiver com.android.printspooler com.android.dreams.basic "
             "org.chromium.webview_shell; do am force-stop $p >/dev/null 2>&1 || true; done; "
+            "for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done; "
             "locksettings set-disabled true >/dev/null 2>&1 || true; "
             "wm dismiss-keyguard >/dev/null 2>&1 || true; "
             "cmd audio set-ringer-mode SILENT >/dev/null 2>&1 || true"
@@ -795,6 +796,7 @@ class AdbDevice:
         all_targets = stopped + [p for p in bloat_targets if p not in stopped]
         cmds = [f"am force-stop {pkg} >/dev/null 2>&1 || true" for pkg in all_targets]
         cmds.append("am kill-all >/dev/null 2>&1 || true")
+        cmds.append("for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done")
         cmds.append("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true")
         self.shell("; ".join(cmds), timeout=20.0)
         return stopped

@@ -17,6 +17,10 @@ services:
     stop_signal: SIGKILL
     stop_grace_period: 0s
     restart: unless-stopped
+    cpus: ${REDROID_CPUS:-4.0}
+    mem_limit: ${REDROID_MEM_LIMIT:-4g}
+    memswap_limit: ${REDROID_MEMSWAP_LIMIT:-6g}
+    cpu_shares: ${REDROID_CPU_SHARES:-512}
     ports:
       - "127.0.0.1:${REDROID_ADB_PORT:-5555}:5555"
     volumes:
