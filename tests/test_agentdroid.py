@@ -221,11 +221,16 @@ class TestOneCommandInstaller(unittest.TestCase):
 
 
 class TestLiveWatcherSimulatorOverlay(unittest.TestCase):
+    @patch("agentdroid.watcher.is_scrcpy_running", return_value=False)
     @patch("agentdroid.watcher.has_gui_display", return_value=True)
     @patch("shutil.which", return_value="/usr/bin/scrcpy")
     @patch("subprocess.Popen")
     def test_scrcpy_simulator_overlay_cmd_arguments(
-        self, mock_popen: MagicMock, mock_which: MagicMock, mock_display: MagicMock
+        self,
+        mock_popen: MagicMock,
+        mock_which: MagicMock,
+        mock_display: MagicMock,
+        mock_running: MagicMock,
     ) -> None:
         from agentdroid.watcher import LiveWatcher
 
@@ -319,7 +324,7 @@ class TestArtemisEngineAndMcp(unittest.TestCase):
     def test_mcp_server_protocol_initialize_and_tools(self) -> None:
         from agentdroid.mcp import McpServer
 
-        server = McpServer()
+        server = McpServer(codemode=False)
         # 1. Initialize
         init_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "agentdroid")
@@ -1112,7 +1117,7 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
         import json
         from agentdroid.mcp import McpServer
 
-        server = McpServer()
+        server = McpServer(codemode=False)
         tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
         self.assertIn("mobile_clean_device", tool_names)
@@ -1139,6 +1144,231 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
             helper._input_sock = fake_sock
         fake_sock.close.assert_called_once()
         self.assertIsNone(helper._input_sock)
+
+    @patch("agentdroid.watcher.is_scrcpy_running", return_value=True)
+    @patch("agentdroid.watcher.has_gui_display", return_value=True)
+    @patch("shutil.which", return_value="/usr/bin/scrcpy")
+    @patch("subprocess.Popen")
+    def test_watcher_start_reuses_existing_scrcpy_window(
+        self,
+        mock_popen: MagicMock,
+        mock_which: MagicMock,
+        mock_display: MagicMock,
+        mock_running: MagicMock,
+    ) -> None:
+        from agentdroid.watcher import LiveWatcher
+
+        watcher = LiveWatcher("127.0.0.1:5555", watch=True)
+        res = watcher.start()
+        self.assertEqual(res, {"mode": "watch", "viewer": "existing"})
+        mock_popen.assert_not_called()
+
+    def test_compact_workflow_report_strips_intermediate_ui_on_success(self) -> None:
+        from agentdroid.mcp import _compact_workflow_report
+
+        raw = {
+            "ok": True,
+            "mode": "watch",
+            "device": "127.0.0.1:5555",
+            "duration_sec": 4.2,
+            "pushed_files": [],
+            "installed_apks": [],
+            "captured_vars": {"fuel": "7,093.33"},
+            "ui_actions_executed": [
+                {
+                    "step": 1,
+                    "action": {"type": "wait_any"},
+                    "result": {"success": True, "matched": "Driving Mode", "ui": {"elements": [{"id": 1}] * 40}},
+                }
+            ],
+            "ui_summary": {
+                "foreground": {"package": "net.gsantner.markor"},
+                "display_size": [720, 1280],
+                "element_count": 2,
+                "elements": [{"id": 1}, {"id": 2}],
+                "formatted_text": "[#1] | TextView: 'Done'",
+            },
+        }
+        compact = _compact_workflow_report(raw)
+        self.assertEqual(compact["captured_vars"], {"fuel": "7,093.33"})
+        self.assertNotIn("ui", compact["steps"][0])
+        self.assertNotIn("elements", compact["ui_summary"])
+        self.assertEqual(compact["ui_summary"]["formatted_text"], "[#1] | TextView: 'Done'")
+        self.assertNotIn("pushed_files", compact)
+
+        failed = {
+            "ok": False,
+            "mode": "watch",
+            "device": "127.0.0.1:5555",
+            "duration_sec": 5.0,
+            "errors": ["boom"],
+            "ui_actions_executed": [
+                {
+                    "step": 1,
+                    "action": {"type": "click"},
+                    "result": {"success": True, "ui": {"elements": [{"id": 1}] * 40, "formatted_text": "step1"}},
+                },
+                {
+                    "step": 2,
+                    "action": {"type": "wait_any"},
+                    "result": {"success": False, "error": "timeout", "ui": {"elements": [{"id": 2}] * 40, "formatted_text": "[#2] | TextView: 'Error'"}},
+                },
+            ],
+        }
+        compact_fail = _compact_workflow_report(failed)
+        self.assertFalse(compact_fail["ok"])
+        self.assertEqual(compact_fail["errors"], ["boom"])
+        self.assertNotIn("ui_formatted", compact_fail["steps"][0])
+        self.assertEqual(compact_fail["steps"][1]["ui_formatted"], "[#2] | TextView: 'Error'")
+
+    def test_spatial_and_hash_resource_id_selectors(self) -> None:
+        from agentdroid.helper import select_ui_element
+
+        elements = [
+            {"id": 1, "class": "TextView", "label": "ROLL NO.", "center": [540, 940]},
+            {"id": 2, "class": "EditText", "label": "EditText", "clickable": True, "editable": True, "center": [540, 1050]},
+            {"id": 3, "class": "TextView", "label": "PASSWORD", "center": [540, 1160]},
+            {"id": 4, "class": "EditText", "label": "EditText", "clickable": True, "editable": True, "center": [540, 1270]},
+            {"id": 5, "class": "TextView", "label": "3", "clickable": True, "resource_id": "org.fossify.math:id/btn_3", "center": [675, 1920]},
+        ]
+        # #idx selects by numeric index; #resource_id selects by resource_id
+        self.assertEqual(select_ui_element(elements, "#3")["id"], 3)
+        self.assertEqual(select_ui_element(elements, "#btn_3")["id"], 5)
+        # Spatial selectors disambiguate duplicate EditText fields on unseen forms
+        self.assertEqual(select_ui_element(elements, "edit:below:ROLL NO.")["id"], 2)
+        self.assertEqual(select_ui_element(elements, "edit:below:PASSWORD")["id"], 4)
+        self.assertEqual(select_ui_element(elements, "above:PASSWORD")["id"], 2)
+
+    def test_app_cards_record_and_load(self) -> None:
+        import os
+        import tempfile
+        from agentdroid.app_cards import load_app_cards, record_app_card
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENTDROID_APP_CARDS_DIR": tmp}):
+                record_app_card({
+                    "foreground": {"package": "com.example.unseen"},
+                    "elements": [
+                        {"id": 1, "label": "Sign In", "clickable": True, "resource_id": "com.example.unseen:id/btn_login"},
+                        {"id": 2, "label": "12:00", "systemui": True, "resource_id": "clock"},
+                    ],
+                })
+                cards = load_app_cards()
+                self.assertIn("com.example.unseen", cards)
+                self.assertIn("btn_login", cards["com.example.unseen"]["resource_ids"])
+                self.assertNotIn("clock", cards["com.example.unseen"]["resource_ids"])
+
+    def test_mcp_codemode_single_tool_and_sandbox_execution(self) -> None:
+        import json
+        from agentdroid.mcp import McpServer
+
+        server = McpServer(codemode=True)
+        tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools = tools_resp["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["mobile_codemode"])
+
+        server.adb.connect = MagicMock(return_value=True)
+        server.adb.provision_silent = MagicMock(return_value={"provisioned": True})
+        server.adb.launch_app = MagicMock(return_value={"launched": True, "package": "org.fossify.math"})
+        server.adb.stop_app = MagicMock(return_value=True)
+        server.adb.trim_background_apps = MagicMock(return_value=["org.fossify.math"])
+        server.engine.get_screen_data = MagicMock(
+            return_value={
+                "foreground": {"package": "org.fossify.math"},
+                "elements": [{"id": 1, "label": "7,093.33", "resource_id": "result"}],
+                "formatted_text": "[#1] | TextView: '7,093.33' | ID: result",
+            }
+        )
+        server.engine.helper.close = MagicMock()
+
+        resp = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_codemode",
+                "arguments": {
+                    "code": (
+                        "phone.launch('org.fossify.math')\n"
+                        "ui = phone.dump()\n"
+                        "m = re.search(r'([0-9.,]+)', ui['formatted_text'])\n"
+                        "print('parsed')\n"
+                        "return {'val': m.group(1) if m else None}"
+                    ),
+                    "clean_after": True,
+                },
+            },
+        })
+        self.assertFalse(resp["result"]["isError"])
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "codemode")
+        self.assertEqual(payload["result"], {"val": "1"})
+        self.assertEqual(payload["logs"], "parsed")
+        server.adb.stop_app.assert_called_with("org.fossify.math")
+
+        # Verify restricted sandbox blocks __import__ / open
+        bad_resp = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_codemode",
+                "arguments": {"code": "import os\nreturn os.getcwd()", "clean_after": False},
+            },
+        })
+        bad_payload = json.loads(bad_resp["result"]["content"][0]["text"])
+        self.assertFalse(bad_payload["ok"])
+        self.assertIn("ImportError", bad_payload["error"])
+
+    def test_codemode_wait_for_human_toggles_interactive_scrcpy(self) -> None:
+        from agentdroid.adb import AdbDevice
+        from agentdroid.codemode import PhoneSandboxAPI
+        from agentdroid.engine import AndroidEngine
+
+        adb = AdbDevice(serial="127.0.0.1:5555")
+        engine = AndroidEngine(adb)
+        mock_watcher = MagicMock()
+        phone = PhoneSandboxAPI(adb, engine, watcher=mock_watcher)
+        phone.dump = MagicMock(
+            side_effect=[
+                {"formatted_text": "[#1] | Button: 'Sign In'"},
+                {"formatted_text": "[#1] | Button: 'Sign In'"},
+                {"formatted_text": "[#1] | TextView: 'Dashboard'"},
+            ]
+        )
+        with patch("agentdroid.codemode.time.sleep"):
+            res = phone.wait_for_human(reason="Solve CAPTCHA", until_text="Dashboard", timeout=10.0)
+
+        self.assertTrue(res["completed"])
+        self.assertFalse(phone.keep_interactive_on_exit)
+        self.assertEqual(mock_watcher.set_interactive.call_args_list[0].args, (True,))
+        self.assertEqual(mock_watcher.set_interactive.call_args_list[-1].args, (False,))
+
+        # Timeout leaves interactive window open instead of raising
+        mock_watcher.reset_mock()
+        phone2 = PhoneSandboxAPI(adb, engine, watcher=mock_watcher)
+        phone2.dump = MagicMock(return_value={"formatted_text": "[#1] | Button: 'Sign In'"})
+        with patch("agentdroid.codemode.time.sleep"), patch(
+            "agentdroid.codemode.time.monotonic", side_effect=[0.0, 0.0, 2.0, 2.0]
+        ):
+            res2 = phone2.wait_for_human(reason="Solve CAPTCHA", until_text="Dashboard", timeout=1.0)
+        self.assertFalse(res2["completed"])
+        self.assertTrue(res2["waiting_for_human"])
+        self.assertTrue(phone2.keep_interactive_on_exit)
+        self.assertEqual(mock_watcher.set_interactive.call_args_list, [((True,), {})])
+
+    def test_codemode_compacts_raw_elements_in_result(self) -> None:
+        from agentdroid.codemode import _compact_codemode_result
+
+        raw = {
+            "home_top_elements": [{"id": i, "class": "TextView", "center": [10, 20]} for i in range(1, 20)],
+            "findings": ["BUG-1"],
+        }
+        compacted = _compact_codemode_result(raw)
+        self.assertIsInstance(compacted["home_top_elements"], str)
+        self.assertIn("19 raw elements omitted", compacted["home_top_elements"])
+        self.assertEqual(compacted["findings"], ["BUG-1"])
 
 
 if __name__ == "__main__":

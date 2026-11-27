@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -17,6 +18,52 @@ def has_gui_display() -> bool:
     if sys.platform in ("darwin", "win32"):
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def is_scrcpy_running(serial: str) -> bool:
+    """Return True if a scrcpy overlay is already attached to ``serial``."""
+    if not serial:
+        return False
+    proc_root = os.path.join("/", "proc")
+    if os.path.isdir(proc_root):
+        try:
+            with os.scandir(proc_root) as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        with open(os.path.join(entry.path, "cmdline"), "rb") as f:
+                            cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                        if "scrcpy" in cmd and serial in cmd:
+                            return True
+                    except OSError:
+                        continue
+            return False
+        except OSError:
+            pass
+    return False
+
+
+def kill_existing_scrcpy(serial: str) -> None:
+    """Terminate any existing scrcpy overlay attached to ``serial``."""
+    if not serial:
+        return
+    proc_root = os.path.join("/", "proc")
+    if not os.path.isdir(proc_root):
+        return
+    try:
+        for entry in os.scandir(proc_root):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(os.path.join(entry.path, "cmdline"), "rb") as f:
+                    cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if "scrcpy" in cmd and serial in cmd:
+                    os.kill(int(entry.name), signal.SIGTERM)
+            except OSError:
+                continue
+    except OSError:
+        pass
 
 
 def detect_dock_coordinates(
@@ -103,7 +150,7 @@ class LiveWatcher:
         self.window_y = window_y
         self._scrcpy_proc: subprocess.Popen | None = None
 
-    def start(self) -> dict[str, str | None]:
+    def start(self, *, force_restart: bool = False) -> dict[str, str | None]:
         """Open the floating overlay if --watch is enabled; no-op in --headless mode."""
         if not self.watch:
             return {"mode": "headless", "viewer": None}
@@ -115,6 +162,13 @@ class LiveWatcher:
                 file=sys.stderr,
             )
             return {"mode": "watch", "viewer": "none"}
+
+        if not force_restart and is_scrcpy_running(self.serial):
+            return {"mode": "watch", "viewer": "existing"}
+
+        if force_restart:
+            self.stop(force=True)
+            kill_existing_scrcpy(self.serial)
 
         if self.window_x is None or self.window_y is None:
             w, h, x, y = detect_dock_coordinates(self.window_width, self.window_height)
@@ -168,6 +222,18 @@ class LiveWatcher:
             file=sys.stderr,
         )
         return {"mode": "watch", "viewer": "scrcpy_overlay"}
+
+    def set_interactive(self, enabled: bool, *, title: str | None = None) -> dict[str, str | None]:
+        """Switch the live scrcpy overlay between human-interactive and agent-locked (--no-control)."""
+        self.watch = True
+        self.interactive_control = bool(enabled)
+        if title is not None:
+            self.window_title = title
+        elif enabled:
+            self.window_title = f"👤 AgentDroid · Human Input Needed ({self.serial})"
+        else:
+            self.window_title = None
+        return self.start(force_restart=True)
 
     def _try_enable_floating(self, title: str, width: int, height: int) -> None:
         """Attempt to enforce floating and target dimensions on Linux tiling WMs (Hyprland, Sway, i3)."""

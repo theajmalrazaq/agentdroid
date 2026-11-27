@@ -620,7 +620,15 @@ class AndroidEngine:
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust wait_condition fallback: %s", exc)
 
-        needles = [p.strip().lower() for p in patterns if p.strip()]
+        needles = [
+            (
+                p.strip()[1:]
+                if p.strip().startswith("#") and not p.strip()[1:].isdigit()
+                else p.strip()
+            ).lower()
+            for p in patterns
+            if p.strip()
+        ]
         started = time.monotonic()
         deadline = started + max(0.2, timeout)
         prev_sig_val: str | None = None

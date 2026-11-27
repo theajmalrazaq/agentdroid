@@ -434,6 +434,12 @@ class CompoundPipeline:
             # 20. Compact UI hierarchy summary (enabled by default so host AI agent sees current screen)
             if spec.dump_ui:
                 report["ui_summary"] = self.helper.dump_compact_ui()
+                try:
+                    from agentdroid.app_cards import record_app_card
+
+                    record_app_card(report["ui_summary"])
+                except OSError:
+                    pass
 
             # 21. Optional app stop and background cleanup after task
             if spec.stop_after or spec.clean_after:

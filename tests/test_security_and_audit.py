@@ -245,7 +245,7 @@ class TestSecurityAndApkVerification(unittest.TestCase):
         self.assertTrue(any("--safe" in e for e in report["errors"]))
 
         # 2. MCP server in safe_mode cannot be bypassed by workflow arguments
-        server = McpServer(serial="127.0.0.1:5555", safe_mode=True)
+        server = McpServer(serial="127.0.0.1:5555", safe_mode=True, codemode=False)
         with patch.object(AdbDevice, "connect", return_value=True):
             resp = server.handle_request(
                 {

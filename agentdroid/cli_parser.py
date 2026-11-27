@@ -677,6 +677,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target AI assistant to configure (default: all).",
     )
     _add_safe_arguments(mcp_p)
+    mcp_p.add_argument(
+        "--codemode",
+        action="store_true",
+        help="(Default) Expose only the single Cloudflare-style Code Mode tool (mobile_codemode).",
+    )
+    mcp_p.add_argument(
+        "--full-tools",
+        action="store_true",
+        help="Expose all legacy MCP tools in addition to mobile_codemode.",
+    )
     mcp_p.add_argument("-j", "--json", action="store_true", help="Print JSON output.")
     mcp_p.set_defaults(func=cmd_mcp)
 

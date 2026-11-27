@@ -125,8 +125,70 @@ def _is_ime_node(package_name: str, short_class: str) -> bool:
     return "inputmethod" in low or "latinime" in low or "gboard" in low
 
 
+def _select_spatial_element(
+    elements: list[dict[str, Any]],
+    direction: str,
+    anchor_sel: str,
+    *,
+    kind: str = "any",
+) -> dict[str, Any] | None:
+    """Resolve an element spatially relative to ``anchor_sel`` (below/above/left-of/right-of/near)."""
+    anchor = select_ui_element(elements, anchor_sel)
+    if not anchor:
+        return None
+    acenter = anchor.get("center")
+    if not isinstance(acenter, (list, tuple)) or len(acenter) != 2:
+        return None
+    ax, ay = int(acenter[0]), int(acenter[1])
+    anchor_id = anchor.get("id")
+
+    best_key: tuple[int, int, int] | None = None
+    best_el: dict[str, Any] | None = None
+    for pos, el in enumerate(elements):
+        if anchor_id is not None and el.get("id") == anchor_id:
+            continue
+        if el.get("systemui"):
+            continue
+        cls_name = str(el.get("class") or "")
+        clickable = bool(el.get("clickable"))
+        editable = bool(el.get("editable"))
+        if kind == "btn" and not clickable and "Button" not in cls_name:
+            continue
+        if kind == "edit" and not editable:
+            continue
+
+        center = el.get("center")
+        if not isinstance(center, (list, tuple)) or len(center) != 2:
+            continue
+        cx, cy = int(center[0]), int(center[1])
+        dx, dy = cx - ax, cy - ay
+
+        if direction == "below" and cy <= ay:
+            continue
+        if direction == "above" and cy >= ay:
+            continue
+        if direction == "right-of" and cx <= ax:
+            continue
+        if direction == "left-of" and cx >= ax:
+            continue
+
+        interactive = 0 if (clickable or editable) else 1
+        if direction in ("below", "above"):
+            dist = abs(dy) + (abs(dx) * 2)
+        elif direction in ("left-of", "right-of"):
+            dist = abs(dx) + (abs(dy) * 2)
+        else:
+            dist = abs(dx) + abs(dy)
+
+        cand_key = (interactive, dist, pos)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_el = el
+    return best_el
+
+
 def select_ui_element(elements: list[dict[str, Any]], selector: str) -> dict[str, Any] | None:
-    """Universal interactivity-scored element selector (#idx, btn:, edit:, exact:, id:, substring)."""
+    """Universal interactivity-scored element selector (#idx, #id, btn:, edit:, below:, above:, left-of:, right-of:, near:, exact:, id:, substring)."""
     sel = selector.strip()
     if not sel or not elements:
         return None
@@ -153,6 +215,21 @@ def select_ui_element(elements: list[dict[str, Any]], selector: str) -> dict[str
             mode = m
             needle_raw = sel[len(prefix) :].strip()
             break
+
+    for spatial_dir in ("below:", "above:", "left-of:", "right-of:", "near:"):
+        if needle_raw.startswith(spatial_dir):
+            anchor_sel = needle_raw[len(spatial_dir) :].strip()
+            if anchor_sel:
+                return _select_spatial_element(
+                    elements,
+                    spatial_dir[:-1],
+                    anchor_sel,
+                    kind=mode if mode in ("btn", "edit") else "any",
+                )
+
+    if mode == "any" and sel.startswith("#") and not sel[1:].isdigit():
+        mode = "id"
+        needle_raw = sel[1:].strip()
 
     needle = needle_raw.lower()
     if not needle:

@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from agentdroid.adb import AdbDevice
+from agentdroid.codemode import CODEMODE_TOOL_DEFINITION, execute_codemode
 from agentdroid.engine import AndroidEngine
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,73 @@ logger = logging.getLogger(__name__)
 MCP_VERSION = "2024-11-05"
 SERVER_NAME = "agentdroid"
 SERVER_VERSION = "0.3.0"
+
+
+def _compact_workflow_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Strip bulky intermediate UI dumps from MCP workflow reports (both success and failure) to save LLM tokens."""
+    ok = bool(report.get("ok"))
+    out: dict[str, Any] = {
+        "ok": ok,
+        "mode": report.get("mode"),
+        "device": report.get("device"),
+        "duration_sec": report.get("duration_sec"),
+    }
+    if report.get("errors"):
+        out["errors"] = report["errors"]
+    if report.get("captured_vars"):
+        out["captured_vars"] = report["captured_vars"]
+    if report.get("assertions"):
+        out["assertions"] = report["assertions"]
+    if report.get("clipboard") is not None:
+        out["clipboard"] = report["clipboard"]
+    if report.get("notifications") is not None:
+        out["notifications"] = report["notifications"]
+    if report.get("pulled_files"):
+        out["pulled_files"] = report["pulled_files"]
+    if report.get("screenshot"):
+        out["screenshot"] = report["screenshot"]
+    if report.get("cleaned_processes"):
+        out["cleaned_processes"] = report["cleaned_processes"]
+    if not ok and isinstance(report.get("crashes"), dict) and report["crashes"].get("has_crashes"):
+        out["crashes"] = report["crashes"]
+
+    raw_steps = report.get("ui_actions_executed") or []
+    steps = []
+    for idx, item in enumerate(raw_steps):
+        act = item.get("action") or {}
+        res = item.get("result") or {}
+        compact_step: dict[str, Any] = {
+            "step": item.get("step"),
+            "type": act.get("type"),
+            "success": res.get("success", True),
+        }
+        for k in ("matched", "var", "value", "skipped", "error", "selector"):
+            if k in res and res[k] is not None:
+                compact_step[k] = res[k]
+        # On failure, preserve formatted UI only for the failing step
+        if not ok and (not res.get("success", True) or idx == len(raw_steps) - 1):
+            step_ui = res.get("ui")
+            if isinstance(step_ui, dict) and step_ui.get("formatted_text"):
+                compact_step["ui_formatted"] = step_ui["formatted_text"]
+        steps.append(compact_step)
+    if steps:
+        out["steps_executed"] = len(steps)
+        out["steps"] = steps
+
+    ui_summary = report.get("ui_summary")
+    if isinstance(ui_summary, dict):
+        compact_ui: dict[str, Any] = {
+            "foreground": ui_summary.get("foreground"),
+            "display_size": ui_summary.get("display_size"),
+            "element_count": ui_summary.get("element_count"),
+        }
+        if ui_summary.get("formatted_text"):
+            compact_ui["formatted_text"] = ui_summary["formatted_text"]
+        elif ui_summary.get("elements"):
+            compact_ui["elements"] = ui_summary["elements"]
+        out["ui_summary"] = compact_ui
+
+    return out
 
 TOOL_DEFINITIONS = [
     {
@@ -305,6 +373,7 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    CODEMODE_TOOL_DEFINITION,
 ]
 
 
@@ -317,6 +386,7 @@ class McpServer:
         *,
         safe_mode: bool | None = None,
         shell_allowlist: list[str] | tuple[str, ...] | str | None = None,
+        codemode: bool = True,
     ) -> None:
         self.adb = AdbDevice(
             serial=serial,
@@ -324,6 +394,7 @@ class McpServer:
             shell_allowlist=shell_allowlist,
         )
         self.engine = AndroidEngine(self.adb)
+        self.codemode = bool(codemode)
 
     def handle_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         req_id = msg.get("id")
@@ -348,7 +419,8 @@ class McpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}
+            tools = [CODEMODE_TOOL_DEFINITION] if self.codemode else TOOL_DEFINITIONS
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
@@ -383,6 +455,17 @@ class McpServer:
         return None
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name == "mobile_codemode":
+            res = execute_codemode(
+                self.adb,
+                self.engine,
+                code=str(args.get("code") or ""),
+                watch=bool(args.get("watch", False)),
+                interactive=bool(args.get("interactive", False)),
+                clean_after=bool(args.get("clean_after", not bool(self.adb.safe_mode))),
+            )
+            return json.dumps(res, indent=2, ensure_ascii=False)
+
         if name == "mobile_run_workflow":
             from agentdroid.pipeline import CompoundPipeline, PipelineSpec
 
@@ -395,7 +478,7 @@ class McpServer:
                 spec.shell_allowlist = list(self.adb.shell_allowlist)
             pipeline = CompoundPipeline(spec)
             report = pipeline.run()
-            return json.dumps(report, indent=2, ensure_ascii=False)
+            return json.dumps(_compact_workflow_report(report), indent=2, ensure_ascii=False)
 
         if name == "mobile_get_device_state":
             vtype = args.get("view_type", "hierarchy")
@@ -523,22 +606,25 @@ class McpServer:
                 return json.dumps({"clipboard": clip}, indent=2)
 
         if name == "mobile_diagnose":
+            from agentdroid.app_cards import load_app_cards
+
             conn = self.adb.connect(timeout=5.0)
             is_root = self.adb.ensure_root() if conn else False
             silent_ok = self.adb.is_provisioned_silent() if conn else False
             ping = self.engine.helper.ping() if conn else None
             launcher_apps = self.adb.list_launcher_apps() if conn else []
-            return json.dumps(
-                {
-                    "serial": self.adb.serial,
-                    "connected": conn,
-                    "root_adb": is_root,
-                    "silent_provisioned": silent_ok,
-                    "accessibility_helper": ping or {"reachable": False},
-                    "installed_apps": launcher_apps,
-                },
-                indent=2,
-            )
+            payload: dict[str, Any] = {
+                "serial": self.adb.serial,
+                "connected": conn,
+                "root_adb": is_root,
+                "silent_provisioned": silent_ok,
+                "accessibility_helper": ping or {"reachable": False},
+                "installed_apps": launcher_apps,
+            }
+            cards = load_app_cards()
+            if cards:
+                payload["app_cards"] = cards
+            return json.dumps(payload, indent=2, ensure_ascii=False)
 
         if name == "mobile_clean_device":
             keep = set(args.get("keep_packages") or [])
@@ -627,20 +713,22 @@ def install_mcp_config(target_agent: str = "all") -> dict[str, list[str]]:
             gemini_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             installed.append(str(gemini_cfg))
 
-            # Sync schema caches for Antigravity lazy-loaded tools
+            # Sync schema caches for Antigravity lazy-loaded tools (single Code Mode tool only)
             for mcp_cache_dir in [
                 home / ".gemini" / "antigravity-cli" / "mcp" / "agentdroid",
                 home / ".gemini" / "antigravity" / "mcp" / "agentdroid",
             ]:
                 if mcp_cache_dir.is_dir():
-                    for tool in TOOL_DEFINITIONS:
-                        tool_file = mcp_cache_dir / f"{tool['name']}.json"
-                        t_data = {
-                            "name": tool["name"],
-                            "description": tool["description"],
-                            "parameters": tool["inputSchema"],
-                        }
-                        tool_file.write_text(json.dumps(t_data, indent=2) + "\n", encoding="utf-8")
+                    for stale in mcp_cache_dir.glob("*.json"):
+                        if stale.name != f"{CODEMODE_TOOL_DEFINITION['name']}.json":
+                            stale.unlink(missing_ok=True)
+                    tool_file = mcp_cache_dir / f"{CODEMODE_TOOL_DEFINITION['name']}.json"
+                    t_data = {
+                        "name": CODEMODE_TOOL_DEFINITION["name"],
+                        "description": CODEMODE_TOOL_DEFINITION["description"],
+                        "parameters": CODEMODE_TOOL_DEFINITION["inputSchema"],
+                    }
+                    tool_file.write_text(json.dumps(t_data, indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
             logger.debug("Failed writing %s: %s", gemini_cfg, exc)
 

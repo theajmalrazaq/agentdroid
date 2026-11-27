@@ -402,7 +402,53 @@ pub fn parse_hierarchy_xml(
     })
 }
 
-/// Interactivity-aware selector supporting `#idx`, `btn:`, `edit:`, `exact:`, `id:`, `text:`.
+fn select_spatial<'a>(
+    elements: &'a [UiElement],
+    direction: &str,
+    anchor_sel: &str,
+    kind: &str,
+) -> Option<&'a UiElement> {
+    let anchor = select_element(elements, anchor_sel)?;
+    let (ax, ay) = (anchor.center[0], anchor.center[1]);
+    let mut best: Option<((u8, i32, usize), &'a UiElement)> = None;
+
+    for (pos, el) in elements.iter().enumerate() {
+        if el.id == anchor.id || el.systemui {
+            continue;
+        }
+        if kind == "btn" && !el.clickable && !el.class_short.contains("Button") {
+            continue;
+        }
+        if kind == "edit" && !el.editable {
+            continue;
+        }
+        let (cx, cy) = (el.center[0], el.center[1]);
+        let (dx, dy) = (cx - ax, cy - ay);
+        let dir_ok = match direction {
+            "below" => cy > ay,
+            "above" => cy < ay,
+            "right-of" => cx > ax,
+            "left-of" => cx < ax,
+            _ => true,
+        };
+        if !dir_ok {
+            continue;
+        }
+        let interactive = if el.clickable || el.editable { 0 } else { 1 };
+        let dist = match direction {
+            "below" | "above" => dy.abs() + dx.abs() * 2,
+            "left-of" | "right-of" => dx.abs() + dy.abs() * 2,
+            _ => dx.abs() + dy.abs(),
+        };
+        let key = (interactive, dist, pos);
+        if best.as_ref().map_or(true, |(bk, _)| key < *bk) {
+            best = Some((key, el));
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
+/// Interactivity-aware selector supporting `#idx`, `#id`, `btn:`, `edit:`, `below:`, `above:`, `left-of:`, `right-of:`, `near:`, `exact:`, `id:`, `text:`.
 pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&'a UiElement> {
     let sel = selector.trim();
     if sel.is_empty() {
@@ -419,7 +465,7 @@ pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&
         }
     }
 
-    let (mode, needle_raw) = if let Some(rest) = sel.strip_prefix("btn:") {
+    let (mut mode, mut needle_raw) = if let Some(rest) = sel.strip_prefix("btn:") {
         ("btn", rest.trim())
     } else if let Some(rest) = sel.strip_prefix("edit:") {
         ("edit", rest.trim())
@@ -432,6 +478,25 @@ pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&
     } else {
         ("any", sel)
     };
+
+    for dir_prefix in ["below:", "above:", "left-of:", "right-of:", "near:"] {
+        if let Some(anchor_sel) = needle_raw.strip_prefix(dir_prefix) {
+            let anchor_trimmed = anchor_sel.trim();
+            if !anchor_trimmed.is_empty() {
+                let kind = if mode == "btn" || mode == "edit" { mode } else { "any" };
+                return select_spatial(elements, &dir_prefix[..dir_prefix.len() - 1], anchor_trimmed, kind);
+            }
+        }
+    }
+
+    if mode == "any" {
+        if let Some(rest) = sel.strip_prefix('#') {
+            if !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit()) {
+                mode = "id";
+                needle_raw = rest.trim();
+            }
+        }
+    }
 
     let needle = needle_raw.to_lowercase();
     if needle.is_empty() {

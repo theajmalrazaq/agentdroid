@@ -653,6 +653,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         serial=getattr(args, "serial", None),
         safe_mode=True if safe_mode else None,
         shell_allowlist=shell_allowlist if shell_allowlist else None,
+        codemode=not bool(getattr(args, "full_tools", False)),
     )
     server.run_stdio()
     return 0
