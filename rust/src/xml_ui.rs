@@ -483,8 +483,17 @@ pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&
         if let Some(anchor_sel) = needle_raw.strip_prefix(dir_prefix) {
             let anchor_trimmed = anchor_sel.trim();
             if !anchor_trimmed.is_empty() {
-                let kind = if mode == "btn" || mode == "edit" { mode } else { "any" };
-                return select_spatial(elements, &dir_prefix[..dir_prefix.len() - 1], anchor_trimmed, kind);
+                let kind = if mode == "btn" || mode == "edit" {
+                    mode
+                } else {
+                    "any"
+                };
+                return select_spatial(
+                    elements,
+                    &dir_prefix[..dir_prefix.len() - 1],
+                    anchor_trimmed,
+                    kind,
+                );
             }
         }
     }
