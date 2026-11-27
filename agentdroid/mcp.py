@@ -597,9 +597,9 @@ class McpServer:
             return json.dumps(notifs, indent=2, ensure_ascii=False)
 
         if name == "mobile_clipboard":
-            text = args.get("text")
-            if text:
-                ok_clip = self.adb.set_clipboard(text)
+            clip_text = args.get("text")
+            if clip_text:
+                ok_clip = self.adb.set_clipboard(str(clip_text))
                 return json.dumps({"action": "set", "result": ok_clip}, indent=2)
             else:
                 clip = self.adb.get_clipboard()
@@ -680,7 +680,8 @@ def install_mcp_config(target_agent: str = "all") -> dict[str, list[str]]:
 
     # 1. Antigravity / Gemini CLI (`agy`) & Gemini Config
     if target_agent in ("all", "antigravity", "gemini", "agy"):
-        import shutil, subprocess
+        import shutil
+        import subprocess
         agy_bin = shutil.which("agy")
         if agy_bin:
             try:

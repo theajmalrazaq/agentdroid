@@ -441,7 +441,7 @@ fn select_spatial<'a>(
             _ => dx.abs() + dy.abs(),
         };
         let key = (interactive, dist, pos);
-        if best.as_ref().map_or(true, |(bk, _)| key < *bk) {
+        if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
             best = Some((key, el));
         }
     }
