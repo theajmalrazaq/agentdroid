@@ -1370,6 +1370,21 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
         self.assertIn("19 raw elements omitted", compacted["home_top_elements"])
         self.assertEqual(compacted["findings"], ["BUG-1"])
 
+    def test_codemode_sandbox_supports_next_and_iter(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        out = execute_codemode(
+            adb,
+            engine,
+            'items = [{"id": 1, "t": "a"}, {"id": 2, "t": "fab"}]\n'
+            'hit = next((x["id"] for x in items if x["t"] == "fab"), None)\n'
+            'return {"hit": hit}',
+            clean_after=False,
+        )
+        self.assertEqual(out["result"]["hit"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,6 +93,12 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "round": round,
     "sorted": sorted,
     "reversed": reversed,
+    "iter": iter,
+    "next": next,
+    "map": map,
+    "filter": filter,
+    "slice": slice,
+    "repr": repr,
     "any": any,
     "all": all,
     "isinstance": isinstance,
@@ -101,6 +107,8 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "RuntimeError": RuntimeError,
     "KeyError": KeyError,
     "IndexError": IndexError,
+    "TypeError": TypeError,
+    "StopIteration": StopIteration,
 }
 
 
