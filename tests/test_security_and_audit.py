@@ -58,8 +58,8 @@ class TestLegalConfigAndRepoInvariants(unittest.TestCase):
         self.assertNotIn("AGENTDROID_CORS_ORIGIN", env_example)
         self.assertNotIn("AGENTDROID_RATE_LIMIT_RPM", env_example)
         self.assertNotIn("docker compose logs redroid server", readme_text)
-        self.assertIn("api.typesafe.ai", readme_text)
-        self.assertIn("TYPESAFE_API_KEY", readme_text)
+        self.assertNotIn("api.typesafe.ai", readme_text)
+        self.assertNotIn("TYPESAFE_API_KEY", readme_text)
         self.assertNotIn("central server", install_sh.lower())
 
         parser = build_parser()

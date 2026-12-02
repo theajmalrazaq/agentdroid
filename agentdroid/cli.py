@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 
-from agentdroid.cli_ai import cmd_ai
 from agentdroid.cli_commands import (
     REPO_ROOT,
     _run_doctor_checks,
@@ -41,7 +40,6 @@ __all__ = [
     "_print_output",
     "_run_doctor_checks",
     "build_parser",
-    "cmd_ai",
     "cmd_app",
     "cmd_daemon",
     "cmd_device",

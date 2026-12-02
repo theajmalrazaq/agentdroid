@@ -1,0 +1,117 @@
+{
+  "phase": "recon",
+  "completed_criteria": [],
+  "pending_criteria": [],
+  "files_touched": [],
+  "known_failures": [
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "Path": "/home/theajmalrazaq/.gemini/config/plugins/gravitas-native/hooks/hooks.json",
+        "StartLine": 1
+      },
+      "fingerprint": "a3cf025ab32ff853",
+      "error": "",
+      "timestamp": "2026-12-02T12:21:02.636594+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "EndLine": 150,
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/tests/test_codemode.py",
+        "StartLine": 1
+      },
+      "fingerprint": "d7d7ab57a3630595",
+      "error": "",
+      "timestamp": "2026-12-02T12:22:38.322519+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "EndLine": 150,
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/tests/test_helper.py",
+        "StartLine": 1
+      },
+      "fingerprint": "ea09a1ee533fee28",
+      "error": "",
+      "timestamp": "2026-12-02T12:22:38.521447+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "EndLine": 150,
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/tests/test_engine.py",
+        "StartLine": 1
+      },
+      "fingerprint": "48f80ecbe36712fa",
+      "error": "",
+      "timestamp": "2026-12-02T12:22:38.752811+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "EndLine": 100,
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/tests/test_security.py",
+        "StartLine": 1
+      },
+      "fingerprint": "c53d7f186c3acee6",
+      "error": "",
+      "timestamp": "2026-12-02T12:22:43.570359+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "EndLine": 100,
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/tests/test_mcp.py",
+        "StartLine": 1
+      },
+      "fingerprint": "ab74d2b6004d11a2",
+      "error": "",
+      "timestamp": "2026-12-02T12:22:43.830091+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "Path": "/home/theajmalrazaq/Projects/agentdroid/.gravitas/contract.json",
+        "StartLine": 1
+      },
+      "fingerprint": "c88c7f527eaf02a7",
+      "error": "",
+      "timestamp": "2026-12-02T12:23:47.893408+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "Path": "/home/theajmalrazaq/.gemini/config/plugins/gravitas-native/.claude-plugin/plugin.json",
+        "StartLine": 1
+      },
+      "fingerprint": "c331a87226dde280",
+      "error": "",
+      "timestamp": "2026-12-02T12:23:48.128003+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "Path": "/home/theajmalrazaq/.gemini/config/plugins/gravitas-native/README.md",
+        "StartLine": 1
+      },
+      "fingerprint": "eeea28fec827d0aa",
+      "error": "",
+      "timestamp": "2026-12-02T12:27:55.898995+00:00"
+    },
+    {
+      "tool": "read_file",
+      "input_summary": {
+        "Path": "/home/theajmalrazaq/.gemini/config/plugins/gravitas-native/pyproject.toml",
+        "StartLine": 1
+      },
+      "fingerprint": "3339bb56be99102b",
+      "error": "",
+      "timestamp": "2026-12-02T12:27:56.438265+00:00"
+    }
+  ],
+  "last_successful_action": null,
+  "next_action": null,
+  "read_files": [],
+  "last_updated": "2026-12-02T12:29:49.690927+00:00"
+}

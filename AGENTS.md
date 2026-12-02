@@ -1,6 +1,6 @@
 # AgentDroid (`agentdroid`) — AI Agent Operating Rules
 
-**Code Mode (`mobile_codemode`) is the single primary execution path.** Write one Python snippet against the `phone` SDK instead of multi-turn tool calls, bash scripts, or `agentdroid ai`.
+**Code Mode (`mobile_codemode`) is the single primary execution path.** Write one Python snippet against the `phone` SDK instead of multi-turn tool calls or bash scripts.
 
 1. **CALL `mobile_codemode` FIRST — ZERO PRE-FLIGHT PROBING**
    - **FORBIDDEN**: Reading `agentdroid/*.py`, running `ping`, `which`, `pgrep`, `curl`, or manual `adb`/`agentdroid-fast` dumps before calling `mobile_codemode`.

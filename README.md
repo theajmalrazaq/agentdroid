@@ -6,7 +6,6 @@ A silent, ultra-fast headless **Android computer for AI coding agents**, built o
 
 - **Native MCP & CLI for AI Agents:** Claude Code, Google Antigravity (`agy`), OpenAI Codex, Cursor, and Windsurf drive Android directly via standard Model Context Protocol (MCP) over stdio or compound CLI calls.
 - **Zero Cloud LLM Keys Required:** The core runtime is 100% local. Your existing AI coding assistant is the brain — zero third-party Python runtime dependencies, zero per-minute sandbox fees, and zero cloud lock-in.
-- **Optional Cloud Dynamic Agent (`agentdroid ai`):** If you explicitly run `agentdroid ai "<goal>"`, it connects to TypeSafe AI (`https://api.typesafe.ai/v1`) requiring `TYPESAFE_API_KEY`. All core MCP and compound CLI workflows remain 100% local.
 - **Single-Turn Compound Execution:** AI agents execute end-to-end tasks in **one shot** (`launch` → `wait-any` → `if-visible` → `fill` → `capture` → `{{var}}` → `assert-text`) without turn-by-turn LLM latency or token waste.
 - **Ultra-Fast Local Peripherals:** In-process `/dev/uinput` daemon (`InputDaemon`) and native accessibility tree dumping (`~16 ms`) deliver compact structured JSON (`~400–600` tokens, filtering soft keyboard noise) saving **85%+ tokens** over raw XML and screenshots.
 - **Dual Operating Modes:** Run silently in the background (`--headless`) for autonomous pipelines, or launch a live floating phone window (`agentdroid watch` / `scrcpy`) to monitor actions in real time.
@@ -259,8 +258,7 @@ agentdroid --headless --safe \
 ### Choosing the Right Execution Strategy
 
 > [!TIP]
-> - **For deterministic or known app flows:** `agy cli` / MCP **One-Shot Compound Execution** is the fastest path (~1.3 s execution, 0 extra LLM turns).
-> - **For unknown, branching, or dynamic UIs:** **TypeSafe JEV** provides sub-second closed-loop recalibration per step, but requires an active TypeSafe API key.
+> - **For deterministic or dynamic app flows:** `mobile_codemode` MCP / `agy cli` **One-Shot Execution** is the fastest path (~1.3 s execution, 0 extra LLM turns).
 
 ---
 
@@ -385,6 +383,5 @@ AgentDroid is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOT
 
 - **[Redroid](https://github.com/remote-android/redroid-doc):** Remote-Android team's containerized Android runtime.
 - **[Google Artemis](https://github.com/google/artemis):** Accessibility Helper APK (Apache-2.0, Copyright Google LLC).
-- **[TypeSafe AI](https://typesafe.ai):** Optional cloud dynamic exploration endpoint (`agentdroid ai`).
 
 **Disclaimer:** AgentDroid is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Google LLC.

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from agentdroid.cli_ai import cmd_ai
 from agentdroid.cli_commands import (
     cmd_app,
     cmd_daemon,
@@ -38,7 +37,6 @@ KNOWN_SUBCOMMANDS = {
     "doctor",
     "mcp",
     "daemon",
-    "ai",
     "-h",
     "--help",
     "--version",
@@ -698,29 +696,6 @@ def build_parser() -> argparse.ArgumentParser:
     daemon_p.add_argument("action", choices=["start", "stop", "status", "serve"], help="Daemon lifecycle action.")
     daemon_p.add_argument("-j", "--json", action="store_true", help="Print JSON output.")
     daemon_p.set_defaults(func=cmd_daemon)
-
-    # --- ai ---
-    ai_p = subparsers.add_parser(
-        "ai",
-        help="Optional cloud autonomous loop calling TypeSafe AI (api.typesafe.ai; requires TYPESAFE_API_KEY).",
-    )
-    ai_p.add_argument("prompt", help="Natural language goal or task prompt.")
-    ai_p.add_argument("-s", "--serial", help="Target Android device serial (default: 127.0.0.1:5555).")
-    ai_p.add_argument("-w", "--watch", action="store_true", help="Launch live visual viewer (scrcpy) during execution.")
-    ai_p.add_argument("--interactive", action="store_true", help="Allow mouse/keyboard input inside watch window.")
-    ai_p.add_argument("--window-width", type=int, default=412, help="Width of the floating watch window (default: 412).")
-    ai_p.add_argument("--window-height", type=int, default=892, help="Height of the floating watch window (default: 892).")
-    ai_p.add_argument("--no-always-on-top", action="store_true", help="Do not keep the watch window on top.")
-    ai_p.add_argument("--borderless", action="store_true", help="Run watch window without borders.")
-    ai_p.add_argument("--max-steps", type=int, default=10, help="Maximum autonomous decision steps (default: 10).")
-    ai_p.add_argument("--launch", metavar="PACKAGE", help="Launch Android package before starting the loop.")
-    ai_p.add_argument("--stop-after", action="store_true", help="Force-stop launched app after execution finishes.")
-    ai_p.add_argument("--clean-after", action="store_true", help="Force-stop all apps and trim idle background processes after execution.")
-    ai_p.add_argument("--clear-data", action="append", metavar="PACKAGE", help="Clear package data before starting (repeatable).")
-    ai_p.add_argument("--key", help="TypeSafe AI API key for api.typesafe.ai (defaults to TYPESAFE_API_KEY env var).")
-    ai_p.add_argument("--model", default="jev-latest", help="TypeSafe model identifier (default: jev-latest).")
-    ai_p.add_argument("-j", "--json", action="store_true", help="Emit JSON execution report.")
-    ai_p.set_defaults(func=cmd_ai)
 
     return parser
 
