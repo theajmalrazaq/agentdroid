@@ -124,10 +124,6 @@ def get_worker() -> RustWorker:
     return _DEFAULT_WORKER
 
 
-def shutdown_worker() -> None:
-    _DEFAULT_WORKER.close()
-
-
 def adb_devices() -> tuple[bool, str]:
     resp = _DEFAULT_WORKER.call({"op": "adb_devices"})
     if resp and resp.get("ok"):
