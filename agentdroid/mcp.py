@@ -464,7 +464,7 @@ class McpServer:
                 interactive=bool(args.get("interactive", False)),
                 clean_after=bool(args.get("clean_after", not bool(self.adb.safe_mode))),
             )
-            return json.dumps(res, indent=2, ensure_ascii=False)
+            return json.dumps(res, separators=(",", ":"), ensure_ascii=False)
 
         if name == "mobile_run_workflow":
             from agentdroid.pipeline import CompoundPipeline, PipelineSpec
@@ -478,7 +478,7 @@ class McpServer:
                 spec.shell_allowlist = list(self.adb.shell_allowlist)
             pipeline = CompoundPipeline(spec)
             report = pipeline.run()
-            return json.dumps(_compact_workflow_report(report), indent=2, ensure_ascii=False)
+            return json.dumps(_compact_workflow_report(report), separators=(",", ":"), ensure_ascii=False)
 
         if name == "mobile_get_device_state":
             vtype = args.get("view_type", "hierarchy")

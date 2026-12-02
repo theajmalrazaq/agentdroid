@@ -275,6 +275,7 @@ impl SessionState {
         max_elements: usize,
         include_ime: bool,
         allow_sparse_fallback: bool,
+        include_systemui: bool,
     ) -> Result<Json, String> {
         let mut fg: Option<Json> = None;
         let mut xml_str = String::new();
@@ -392,6 +393,22 @@ impl SessionState {
             }
         }
 
+        if !include_systemui {
+            let fg_pkg = fg.as_ref().and_then(|f| f.get_str("package")).unwrap_or("");
+            if fg_pkg != "com.android.systemui" && parsed.elements.iter().any(|e| !e.systemui) {
+                parsed.elements.retain(|e| !e.systemui);
+                for (i, el) in parsed.elements.iter_mut().enumerate() {
+                    el.id = i + 1;
+                }
+                parsed.formatted_text = parsed
+                    .elements
+                    .iter()
+                    .map(|e| e.format_line())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+
         let mut sig = String::new();
         for el in &parsed.elements {
             sig.push_str(&el.label);
@@ -449,6 +466,7 @@ impl SessionState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn wait_condition(
         &mut self,
         serial: &str,
@@ -457,6 +475,7 @@ impl SessionState {
         patterns: &[String],
         timeout_sec: f64,
         include_ime: bool,
+        prev_sig_opt: Option<&str>,
     ) -> Result<Json, String> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs_f64(timeout_sec.max(0.2));
@@ -467,7 +486,9 @@ impl SessionState {
             .collect();
         let mut prev_sig: Option<String> = None;
         let mut initial_sig: Option<String> = if mode == "change" {
-            self.last_ui_sig.get(serial).cloned()
+            prev_sig_opt
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| self.last_ui_sig.get(serial).cloned())
         } else {
             None
         };
@@ -475,7 +496,7 @@ impl SessionState {
 
         loop {
             let elapsed = started.elapsed().as_secs_f64();
-            let ui_json = self.dump_ui(serial, token, 100, include_ime, elapsed >= 1.5)?;
+            let ui_json = self.dump_ui(serial, token, 100, include_ime, elapsed >= 1.5, false)?;
             let elements = ui_json
                 .get("elements")
                 .and_then(Json::as_arr)

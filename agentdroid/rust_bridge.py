@@ -256,18 +256,20 @@ def wait_condition(
     patterns: list[str],
     timeout_sec: float = 25.0,
     include_ime: bool = False,
+    prev_sig: str | None = None,
 ) -> dict[str, Any] | None:
-    resp = _DEFAULT_WORKER.call(
-        {
-            "op": "wait",
-            "serial": serial,
-            "token": token,
-            "mode": mode,
-            "patterns": patterns,
-            "timeout_sec": float(timeout_sec),
-            "include_ime": bool(include_ime),
-        }
-    )
+    payload: dict[str, Any] = {
+        "op": "wait",
+        "serial": serial,
+        "token": token,
+        "mode": mode,
+        "patterns": patterns,
+        "timeout_sec": float(timeout_sec),
+        "include_ime": bool(include_ime),
+    }
+    if prev_sig is not None:
+        payload["prev_sig"] = prev_sig
+    resp = _DEFAULT_WORKER.call(payload)
     if resp and resp.get("ok") and isinstance(resp.get("result"), dict):
         return resp["result"]
     return None

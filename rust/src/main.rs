@@ -176,7 +176,8 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             let max_el = req.get_i64("max_elements").unwrap_or(80) as usize;
             let include_ime = req.get_bool("include_ime").unwrap_or(false);
             let allow_fb = req.get_bool("allow_sparse_fallback").unwrap_or(true);
-            match state.dump_ui(serial, &token, max_el, include_ime, allow_fb) {
+            let include_sysui = req.get_bool("include_systemui").unwrap_or(false);
+            match state.dump_ui(serial, &token, max_el, include_ime, allow_fb, include_sysui) {
                 Ok(ui) => obj(vec![("ok", Json::Bool(true)), ("ui", ui)]),
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
@@ -185,6 +186,7 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             let mode = req.get_str("mode").unwrap_or("any");
             let timeout_sec = req.get_f64("timeout_sec").unwrap_or(25.0);
             let include_ime = req.get_bool("include_ime").unwrap_or(false);
+            let prev_sig = req.get_str("prev_sig");
             let patterns: Vec<String> = req
                 .get("patterns")
                 .and_then(Json::as_arr)
@@ -195,7 +197,15 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                         .collect()
                 })
                 .unwrap_or_default();
-            match state.wait_condition(serial, &token, mode, &patterns, timeout_sec, include_ime) {
+            match state.wait_condition(
+                serial,
+                &token,
+                mode,
+                &patterns,
+                timeout_sec,
+                include_ime,
+                prev_sig,
+            ) {
                 Ok(res) => obj(vec![("ok", Json::Bool(true)), ("result", res)]),
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
@@ -339,7 +349,7 @@ fn run_cli() -> i32 {
     let mut state = SessionState::default();
 
     match cmd {
-        "dump" => match state.dump_ui(&serial, &token, max_elements, include_ime, true) {
+        "dump" => match state.dump_ui(&serial, &token, max_elements, include_ime, true, false) {
             Ok(ui) => {
                 if as_json {
                     println!("{}", ui.to_json_string());
@@ -450,7 +460,7 @@ fn run_cli() -> i32 {
         }
         "click" if pos.len() >= 2 => {
             let sel = &pos[1];
-            let res = state.dump_ui(&serial, &token, 120, include_ime, true);
+            let res = state.dump_ui(&serial, &token, 120, include_ime, true, false);
             match res {
                 Ok(ui) => {
                     let arr = ui.get("elements").and_then(Json::as_arr).unwrap_or(&[]);
@@ -497,7 +507,8 @@ fn run_cli() -> i32 {
             let raw = &pos[1];
             let pats: Vec<String> = raw.split('|').map(|s| s.to_string()).collect();
             let mode = if gone { "gone" } else { "any" };
-            match state.wait_condition(&serial, &token, mode, &pats, timeout_sec, include_ime) {
+            match state.wait_condition(&serial, &token, mode, &pats, timeout_sec, include_ime, None)
+            {
                 Ok(r) => {
                     let ok = r.get_bool("success").unwrap_or(false);
                     if as_json {

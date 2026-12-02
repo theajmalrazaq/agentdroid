@@ -31,12 +31,12 @@ CODEMODE_TOOL_DEFINITION: dict[str, Any] = {
         "SDK (`phone`):\n"
         "- phone.launch(pkg) / phone.open_url(url, pkg=None) / phone.install(src)\n"
         "- phone.dump(max_elements=80) -> {foreground, element_count, elements, formatted_text}\n"
-        "- phone.click(sel) / phone.fill(sel, text) / phone.type(text) / phone.append(text)\n"
+        "- phone.click(sel) / phone.tap(x, y) / phone.fill(sel, text) / phone.type(text) / phone.append(text)\n"
         "  Selectors: '#idx', '#res_id', 'id:res_id', 'btn:Text', 'edit:below:Label', 'right-of:Label', 'exact:OK'\n"
         "- phone.wait_any(patterns, timeout=10) / phone.wait_text(text, timeout=10) / phone.wait_stable(timeout=5)\n"
         "- phone.wait_for_human(reason='', until_text=None, until_gone=None, timeout=90) -> unlocks live scrcpy for human input (CAPTCHA/2FA/login), auto-locks & resumes when done (never import modules; re/json/math/time are pre-injected)\n"
         "- phone.capture(regex, selector=None, all=False) -> str | list[str]\n"
-        "- phone.scroll('down'|'up'|'left'|'right') / phone.scroll_to(text) / phone.key('BACK'|'HOME'|'ENTER') / phone.hide_keyboard()\n"
+        "- phone.scroll('down'|'up'|'left'|'right') / phone.swipe(x1, y1, x2, y2) / phone.scroll_to(text) / phone.key('BACK'|'HOME'|'ENTER') / phone.hide_keyboard()\n"
         "- phone.apps() / phone.app_cards() / phone.clipboard(text=None) / phone.notifications() / phone.clean()\n"
         "- phone.run(launch=..., open_url=..., do=[...], assert_text=...) -> dict"
     ),
@@ -150,9 +150,15 @@ class PhoneSandboxAPI:
             self.opened_packages.add(info.package)
         return info.to_dict()
 
-    def dump(self, max_elements: int = 80, include_systemui: bool = False) -> dict[str, Any]:
+    def dump(
+        self,
+        max_elements: int = 80,
+        include_systemui: bool = False,
+        include_ime: bool = False,
+    ) -> dict[str, Any]:
         ui = self._engine.get_screen_data(
             max_elements=max_elements,
+            include_ime=include_ime,
             include_systemui=include_systemui,
         )
         record_app_card(ui)
@@ -263,6 +269,29 @@ class PhoneSandboxAPI:
     def scroll(self, direction: str = "down") -> dict[str, Any]:
         return self._exec({"type": "scroll", "direction": direction})
 
+    def tap(self, x: float, y: float) -> dict[str, Any]:
+        return self._exec({"type": "tap", "x": float(x), "y": float(y)})
+
+    def tap_pct(self, x: float, y: float) -> dict[str, Any]:
+        return self._exec({"type": "tap_pct", "x": float(x), "y": float(y)})
+
+    def swipe(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        duration_ms: int = 300,
+    ) -> dict[str, Any]:
+        return self._exec({
+            "type": "swipe",
+            "x1": float(x1),
+            "y1": float(y1),
+            "x2": float(x2),
+            "y2": float(y2),
+            "duration_ms": int(duration_ms),
+        })
+
     def scroll_to(self, text: str) -> dict[str, Any]:
         return self._exec({"type": "scroll_to", "text": text})
 
@@ -300,6 +329,10 @@ class PhoneSandboxAPI:
         spec_dict.setdefault("auto_provision", False)
         spec_dict.setdefault("check_crashes", False)
         spec = PipelineSpec.from_dict(spec_dict)
+        if spec.launch_target and spec.launch_target != "auto":
+            self.opened_packages.add(spec.launch_target.split("/", 1)[0].strip())
+        if spec.locked_app_package:
+            self.opened_packages.add(spec.locked_app_package.split("/", 1)[0].strip())
         if self._adb.safe_mode:
             spec.safe_mode = True
             spec.shell_allowlist = list(self._adb.shell_allowlist)
@@ -346,8 +379,16 @@ def execute_codemode(
         kwargs["file"] = log_buf
         print(*args, **kwargs)
 
+    _preinjected_modules = {"re": re, "json": json, "math": math, "time": time}
+
+    def _safe_import(name: str, *_args: Any, **_kwargs: Any) -> Any:
+        if name in _preinjected_modules:
+            return _preinjected_modules[name]
+        raise ImportError(f"Import of '{name}' is blocked in Code Mode sandbox")
+
     builtins_env = dict(_SAFE_BUILTINS)
     builtins_env["print"] = _sandbox_print
+    builtins_env["__import__"] = _safe_import
 
     indented = "\n".join(f"    {line}" for line in (code or "pass").splitlines()) or "    pass"
     wrapped = f"def _codemode_main(phone, re, json, math, time):\n{indented}\n"

@@ -329,29 +329,6 @@ AgentDroid runs inside a local privileged Docker container with ADB bound strict
 
 ---
 
-## Benchmarks & Performance
-
-Measured live on local Redroid (`127.0.0.1:5555`, 1080×2400 @ 440 DPI, Artemis v1.2.0):
-
-### UI Tree Dump Speed (Head-to-Head on Same Device)
-
-| Method | Min | Median | Max | Notes |
-|---|---:|---:|---:|---|
-| **`agentdroid-fast` (Rust + Artemis)** | **6.34 ms** | **8.26 ms** (idle) / **41.54 ms** (active) | **162.40 ms** | Full structured JSON tree |
-| **`adb exec-out uiautomator dump`** | 132.63 ms | 136.48 ms | 383.68 ms | Returned 8 bytes on non-idle screens |
-
-### Live Zero-Shot (`agy` / `agentdroid ai`) & `mobile_codemode` Runs
-
-- **PhoneHarness Bench (`4app_new` Redroid-compatible subset, `agy` `--resume` + Code Mode, graded by PhoneHarness's `verify_task()`):** **3 / 4 (75.0%)** passed (`SC11_002` font scale, `SC09_002` dark mode, `SC06_003` calculator `15537`; `SC09_001` answered `25%` + `Wi-Fi Off` accurately but failed PhoneHarness-specific `tool_called` trace check), **2.25 avg steps / task**.
-- **Zero-Shot 20-Task Suite (`agentdroid ai`, `jev-latest`):** **14 / 20 (70.0%)** verified overall (**14 / 14 = 100%** on in-app tasks; 0/5 on home-screen app-drawer launches), **5.78 s / task** avg (**115.69 s** total), **4.7 steps / task**, **346.0 ms** API latency, **67.2 ms** dump latency.
-- **10-Task AndroidWorld-Equivalent Suite (1-shot batched Code Mode):** **10 / 10 (100.0%)** in **17.80 s** (**1.78 s / task**, 33 steps, 9.12–153.59 ms dumps).
-- **25-Task Multi-App Suite (16 Android apps):** **20 / 25 (80.0%)** in **28.50 s** (**1.14 s / task**, 47 steps).
-- **1-Tool MCP Schema:** Exposes 1 tool (`mobile_codemode`) instead of 12 legacy tools (~92% schema token reduction per prompt turn).
-
-*Note: Runs were executed on local Redroid (`127.0.0.1:5555`). Full 116-task AndroidWorld leaderboard evaluation requires the `android_env` `-grpc 8554` emulator harness.*
-
----
-
 ## Repository Structure
 
 ```

@@ -64,10 +64,17 @@ def cmd_ai(args: argparse.Namespace) -> int:
         history: list[dict[str, Any]] = []
         step_log: list[str] = []
         is_success = False
+        installed_apps = adb.list_launcher_apps() if hasattr(adb, "list_launcher_apps") else []
 
         for step in range(1, max_steps + 1):
             ui = engine.get_screen_data(max_elements=80)
-            decision = client.rank_next_action(ui, goal, model=model, step_history=step_log)
+            decision = client.rank_next_action(
+                ui,
+                goal,
+                model=model,
+                step_history=step_log,
+                installed_apps=installed_apps,
+            )
             action_key = decision.get("action_key", "wait")
             action_type = decision.get("action_type") or (
                 "fill"
@@ -124,6 +131,10 @@ def cmd_ai(args: argparse.Namespace) -> int:
                 engine.execute_action({"type": "scroll", "direction": direction})
                 step_log.append(f"Step {step}: Scrolled {direction}")
                 time.sleep(0.5)
+            elif action_type == "launch" and fill_text:
+                adb.launch_app(str(fill_text), wait=True)
+                step_log.append(f"Step {step}: Launched '{fill_text}'")
+                time.sleep(1.0)
             elif action_key == "back":
                 engine.helper.action("global", action="BACK")
                 step_log.append(f"Step {step}: Pressed Back")

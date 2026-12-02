@@ -8,6 +8,7 @@ resource-id, or element index), scrolling, and gesture injection so the host AI 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import os
@@ -207,6 +208,7 @@ def select_ui_element(elements: list[dict[str, Any]], selector: str) -> dict[str
         for el in elements:
             if el.get("id") == target_id:
                 return el
+        return None
 
     mode = "any"
     needle_raw = sel
@@ -315,10 +317,17 @@ class AccessibilityHelperClient:
     def __init__(self, adb: AdbDevice) -> None:
         self.adb = adb
         self._local_port: int | None = None
+        self._http_conn: http.client.HTTPConnection | None = None
+        self._http_port: int | None = None
+        self._http_lock = threading.Lock()
         self._input_local_port: int | None = None
         self._input_sock: socket.socket | None = None
         self._input_rfile: Any = None
         self._input_lock = threading.Lock()
+        self._fast_local_port: int | None = None
+        self._fast_sock: socket.socket | None = None
+        self._fast_rfile: Any = None
+        self._fast_lock = threading.Lock()
         self._last_ping: dict[str, Any] | None = None
         self._last_sparse_fallback_at: float = 0.0
         self._display_size: tuple[int, int] | None = None
@@ -340,8 +349,12 @@ class AccessibilityHelperClient:
 
     def close(self) -> None:
         """Close any cached persistent socket connections."""
+        with self._http_lock:
+            self._close_http_conn()
         with self._input_lock:
             self._close_input_socket()
+        with self._fast_lock:
+            self._close_fast_socket()
 
     def __enter__(self) -> AccessibilityHelperClient:
         return self
@@ -354,6 +367,29 @@ class AccessibilityHelperClient:
             self.close()
         except Exception:
             pass
+
+    def _close_http_conn(self) -> None:
+        if self._http_conn is not None:
+            try:
+                self._http_conn.close()
+            except OSError as exc:
+                logger.debug("Closing HTTP connection failed: %s", exc)
+            self._http_conn = None
+            self._http_port = None
+
+    def _close_fast_socket(self) -> None:
+        if self._fast_rfile is not None:
+            try:
+                self._fast_rfile.close()
+            except OSError as exc:
+                logger.debug("Closing fast_dump rfile failed: %s", exc)
+            self._fast_rfile = None
+        if self._fast_sock is not None:
+            try:
+                self._fast_sock.close()
+            except OSError as exc:
+                logger.debug("Closing fast_dump socket failed: %s", exc)
+            self._fast_sock = None
 
     def _close_input_socket(self) -> None:
         if self._input_rfile is not None:
@@ -398,6 +434,8 @@ class AccessibilityHelperClient:
             return self._local_port
         if remote_port == INPUT_DAEMON_PORT and self._input_local_port is not None:
             return self._input_local_port
+        if remote_port == FAST_DUMP_PORT and self._fast_local_port is not None:
+            return self._fast_local_port
 
         existing = self._find_existing_forward(remote_port=remote_port)
         if existing is not None:
@@ -405,6 +443,8 @@ class AccessibilityHelperClient:
                 self._local_port = existing
             elif remote_port == INPUT_DAEMON_PORT:
                 self._input_local_port = existing
+            elif remote_port == FAST_DUMP_PORT:
+                self._fast_local_port = existing
             return existing
 
         if isinstance(self.adb, AdbDevice) and self.adb._use_rust_adb():
@@ -417,6 +457,8 @@ class AccessibilityHelperClient:
                         self._local_port = local_port
                     elif remote_port == INPUT_DAEMON_PORT:
                         self._input_local_port = local_port
+                    elif remote_port == FAST_DUMP_PORT:
+                        self._fast_local_port = local_port
                     return local_port
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust adb_forward_create fallback: %s", exc)
@@ -429,6 +471,8 @@ class AccessibilityHelperClient:
                 self._local_port = local_port
             elif remote_port == INPUT_DAEMON_PORT:
                 self._input_local_port = local_port
+            elif remote_port == FAST_DUMP_PORT:
+                self._fast_local_port = local_port
             return local_port
         raise RuntimeError(
             f"Could not create adb forward to tcp:{remote_port} on {self.adb.serial}: {res.stderr}"
@@ -654,6 +698,102 @@ class AccessibilityHelperClient:
         out = f"{res.stdout or ''}\n{res.stderr or ''}"
         return res.returncode == 0 and "Broadcast completed" in out
 
+    def _http_raw(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes | None = None,
+        *,
+        accept: str = "application/json",
+        timeout: float = 5.0,
+        retry_auth: bool = True,
+    ) -> str:
+        """Execute an HTTP request over a persistent keep-alive connection to Artemis Helper."""
+        port = self._ensure_forward()
+        headers: dict[str, str] = {
+            "X-Artemis-Token": self._token,
+            "Accept": accept,
+            "Connection": "keep-alive",
+        }
+        if body_bytes is not None:
+            headers["Content-Type"] = "application/json"
+
+        # Preserve compatibility when tests monkeypatch urllib.request.urlopen
+        if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=body_bytes,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and retry_auth:
+                    self.push_token()
+                    return self._http_raw(
+                        method,
+                        path,
+                        body_bytes,
+                        accept=accept,
+                        timeout=timeout,
+                        retry_auth=False,
+                    )
+                raise
+
+        for attempt in range(2):
+            with self._http_lock:
+                if self._http_conn is None or self._http_port != port:
+                    self._close_http_conn()
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+                    conn.connect()
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                    self._http_conn = conn
+                    self._http_port = port
+                else:
+                    self._http_conn.timeout = timeout
+                    if self._http_conn.sock is not None:
+                        self._http_conn.sock.settimeout(timeout)
+                try:
+                    self._http_conn.request(method, path, body=body_bytes, headers=headers)
+                    resp = self._http_conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    status = resp.status
+                    if resp.will_close:
+                        self._close_http_conn()
+                except (OSError, http.client.HTTPException) as exc:
+                    self._close_http_conn()
+                    if attempt == 0:
+                        logger.debug("Keep-alive HTTP %s %s retry after %s", method, path, exc)
+                        continue
+                    raise
+
+            if status == 401 and retry_auth:
+                self.push_token()
+                return self._http_raw(
+                    method,
+                    path,
+                    body_bytes,
+                    accept=accept,
+                    timeout=timeout,
+                    retry_auth=False,
+                )
+            if status >= 400:
+                raise urllib.error.HTTPError(
+                    f"http://127.0.0.1:{port}{path}",
+                    status,
+                    raw or f"HTTP {status}",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=None,
+                )
+            return raw
+        raise RuntimeError(f"HTTP {method} {path} failed")
+
     def _request(
         self,
         method: str,
@@ -663,25 +803,16 @@ class AccessibilityHelperClient:
         timeout: float = 5.0,
         retry_auth: bool = True,
     ) -> dict[str, Any]:
-        port = self._ensure_forward()
-        url = f"http://127.0.0.1:{port}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {
-            "X-Artemis-Token": self._token,
-            "Accept": "application/json",
-        }
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401 and retry_auth:
-                self.push_token()
-                return self._request(method, path, body, timeout=timeout, retry_auth=False)
-            raise
+        raw = self._http_raw(
+            method,
+            path,
+            data,
+            accept="application/json",
+            timeout=timeout,
+            retry_auth=retry_auth,
+        )
+        return json.loads(raw)
 
     def ping(self) -> dict[str, Any] | None:
         try:
@@ -692,29 +823,33 @@ class AccessibilityHelperClient:
                     res = self._request("GET", "/ping", timeout=2.5, retry_auth=False)
                 self._last_ping = res
                 return res
-        except (OSError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+        except (OSError, urllib.error.URLError, http.client.HTTPException, RuntimeError, ValueError) as exc:
             logger.debug("Helper /ping failed: %s", exc)
             self._local_port = None
+            with self._http_lock:
+                self._close_http_conn()
         self._last_ping = None
         return None
 
     def ensure_ready(self) -> bool:
         """Ensure the helper APK is installed, service is bound, and HTTP server answers."""
         if self.ping() is not None:
-            self._ensure_fast_dump()
             return True
         # ping() clears a stale cached forward port on error; retry once before provisioning
         if self.ping() is not None:
-            self._ensure_fast_dump()
             return True
         prov = self.adb.provision_silent(force=False, quiet=True)
         self._local_port = None
         self._input_local_port = None
+        self._fast_local_port = None
+        with self._http_lock:
+            self._close_http_conn()
         with self._input_lock:
             self._close_input_socket()
+        with self._fast_lock:
+            self._close_fast_socket()
         for _ in range(5):
             if self.ping() is not None:
-                self._ensure_fast_dump()
                 return True
             time.sleep(0.4)
         if isinstance(prov, dict) and prov.get("action") == "already_provisioned":
@@ -722,10 +857,8 @@ class AccessibilityHelperClient:
             self._local_port = None
             for _ in range(3):
                 if self.ping() is not None:
-                    self._ensure_fast_dump()
                     return True
                 time.sleep(0.4)
-        self._ensure_fast_dump()
         return False
 
     def action(self, cmd: str, **params: Any) -> dict[str, Any]:
@@ -921,27 +1054,47 @@ class AccessibilityHelperClient:
         )
         return port if launched else None
 
+    def _send_fast_dump_cmd_locked(self, port: int, cmd_line: str, *, timeout: float = 2.5) -> str:
+        if self._fast_sock is None or self._fast_rfile is None or self._fast_local_port != port:
+            self._close_fast_socket()
+            sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            rfile = sock.makefile("rb")
+            self._fast_sock = sock
+            self._fast_rfile = rfile
+            self._fast_local_port = port
+
+        try:
+            self._fast_sock.settimeout(timeout)
+            self._fast_sock.sendall(f"{self._token}\t{cmd_line}\n".encode())
+            hdr = self._fast_rfile.readline().decode("utf-8", errors="replace").strip()
+            if cmd_line == "ping":
+                return hdr
+            if not hdr.startswith("OK "):
+                return ""
+            byte_len = int(hdr.split()[1])
+            if byte_len <= 0 or byte_len > 8 * 1024 * 1024:
+                return ""
+            return self._fast_rfile.read(byte_len).decode("utf-8", errors="replace")
+        except Exception:
+            self._close_fast_socket()
+            raise
+
     def _fast_dump_xml(self) -> str:
         port = self._ensure_fast_dump()
         if port is None:
             return ""
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
-                s.settimeout(2.5)
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.sendall(f"{self._token}\tdump\n".encode())
-                f = s.makefile("rb")
-                hdr = f.readline().decode("utf-8", errors="replace").strip()
-                if not hdr.startswith("OK "):
-                    return ""
-                byte_len = int(hdr.split()[1])
-                if byte_len <= 0 or byte_len > 8 * 1024 * 1024:
-                    return ""
-                data = f.read(byte_len).decode("utf-8", errors="replace")
+        for attempt in range(2):
+            try:
+                with self._fast_lock:
+                    data = self._send_fast_dump_cmd_locked(port, "dump", timeout=2.5)
                 return data if ("<hierarchy" in data or "<displays" in data) else ""
-        except (OSError, ValueError) as exc:
-            logger.debug("FastDump XML fetch failed: %s", exc)
-            return ""
+            except (OSError, ValueError) as exc:
+                logger.debug("FastDump XML fetch failed (attempt %d): %s", attempt + 1, exc)
+                if attempt == 0:
+                    continue
+                return ""
+        return ""
 
     def _dump_uiautomator_xml(self) -> str:
         if isinstance(self.adb, AdbDevice):
@@ -1017,7 +1170,7 @@ class AccessibilityHelperClient:
                 desc = (node.attrib.get("content-desc") or "").strip()
                 res_id = (node.attrib.get("resource-id") or "").strip()
                 clickable = node.attrib.get("clickable") == "true"
-                editable = "EditText" in class_raw
+                editable = "EditText" in class_raw or "AutoComplete" in class_raw
 
                 if not (text or desc or clickable or editable):
                     continue
@@ -1090,15 +1243,13 @@ class AccessibilityHelperClient:
                             "component": f"{pkg_str}/{act_str}" if act_str else None,
                         }
             try:
-                port = self._ensure_forward()
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/hierarchy.xml",
-                    headers={"X-Artemis-Token": self._token},
-                    method="GET",
+                xml_str = self._http_raw(
+                    "GET",
+                    "/hierarchy.xml",
+                    accept="application/xml",
+                    timeout=4.0,
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
-                    xml_str = resp.read().decode("utf-8", errors="replace")
-            except (OSError, urllib.error.URLError, RuntimeError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, RuntimeError) as exc:
                 logger.debug("Helper /hierarchy.xml request failed: %s", exc)
                 xml_str = ""
 

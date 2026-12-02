@@ -21,6 +21,9 @@ DEFAULT_TYPESAFE_API_KEY = os.environ.get("TYPESAFE_API_KEY", "")
 TYPESAFE_BASE_URL = os.environ.get("TYPESAFE_BASE_URL", "https://api.typesafe.ai/v1")
 
 _QUOTED_RE = re.compile(r"(?:^|[\s(:=])['\"]([^'\"]{1,120})['\"](?=$|[\s).,;:!?])")
+_UNQUOTED_FILE_RE = re.compile(r"\b([A-Za-z0-9_\-]+\.(?:md|txt|csv|json|html|pdf|mp3|jpg|png))\b")
+_UNQUOTED_NAMED_RE = re.compile(r"\b(?:named|titled|called)\s+([A-Za-z0-9_\-.]+)", re.IGNORECASE)
+_UNQUOTED_TEXT_RE = re.compile(r"(?:following text|content|message|body)\s*:\s*(.+)$", re.IGNORECASE)
 _GENERIC_EDIT_LABELS = {"edittext", "edit text", ""}
 _GENERIC_CONTAINER_CLASSES = {"LinearLayout", "RelativeLayout", "ViewGroup", "FrameLayout"}
 
@@ -47,12 +50,18 @@ def _infer_container_label(el: dict[str, Any], elements: list[dict[str, Any]]) -
 
 
 def extract_text_inputs(goal: str) -> list[str]:
-    """Extract ordered unique quoted literal values from a task goal string."""
+    """Extract ordered unique quoted (and common unquoted) literal values from a task goal string."""
     seen: list[str] = []
     for match in _QUOTED_RE.finditer(goal):
         val = match.group(1)
         if val and val not in seen:
             seen.append(val)
+    if not seen:
+        for pat in (_UNQUOTED_FILE_RE, _UNQUOTED_NAMED_RE, _UNQUOTED_TEXT_RE):
+            for match in pat.finditer(goal):
+                val = match.group(1).strip()
+                if val and val not in seen:
+                    seen.append(val)
     return seen
 
 
@@ -267,6 +276,7 @@ class TypeSafeAIClient:
         model: str = "jev-latest",
         step_history: list[str] | None = None,
         text_inputs: list[str] | None = None,
+        installed_apps: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Rank actionable UI operations (tap, fill, scroll, back, wait, done) against a goal."""
         elements = ui.get("elements") or []
@@ -357,6 +367,25 @@ class TypeSafeAIClient:
         candidates["wait"] = "Wait 1.5s for UI loading, animation, or active timer/recording"
         candidates["done"] = "Task goal is already achieved on screen or via prior steps; finish now without undoing"
 
+        launch_map: dict[str, str] = {}
+        if installed_apps:
+            goal_words = [w for w in re.findall(r"\w+", goal.lower()) if len(w) >= 3]
+            scored_apps: list[tuple[int, str, str]] = []
+            for app in installed_apps:
+                pkg = str(app.get("package") or "").strip()
+                if not pkg:
+                    continue
+                comp = str(app.get("component") or pkg)
+                hay = f"{pkg} {comp}".lower()
+                score = sum(1 for w in goal_words if w in hay)
+                scored_apps.append((score, pkg, comp))
+            scored_apps.sort(key=lambda item: (-item[0], item[1]))
+            for _score, pkg, _comp in scored_apps[:12]:
+                lkey = f"launch_{pkg}"
+                if lkey not in candidates:
+                    candidates[lkey] = f"Open/launch Android app '{pkg}'"
+                    launch_map[lkey] = pkg
+
         # Build concise filtered UI summary excluding status bar icons
         filtered_lines: list[str] = []
         for el in ordered[:60]:
@@ -407,6 +436,9 @@ class TypeSafeAIClient:
         if picked_key in fill_map:
             matched_element, fill_text = fill_map[picked_key]
             action_type = "fill"
+        elif picked_key in launch_map:
+            action_type = "launch"
+            fill_text = launch_map[picked_key]
         elif picked_key.startswith("tap_"):
             action_type = "tap"
             try:

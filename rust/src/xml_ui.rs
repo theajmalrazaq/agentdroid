@@ -52,22 +52,20 @@ impl UiElement {
     }
 
     pub fn format_line(&self) -> String {
-        let mut parts = vec![
-            format!("[#{}]", self.id),
-            if self.label.is_empty() {
-                self.class_short.clone()
-            } else {
-                format!("{}: '{}'", self.class_short, self.label)
-            },
-        ];
+        let head = if self.label.is_empty() {
+            format!("[#{}] {}", self.id, self.class_short)
+        } else {
+            format!("[#{}] {}: '{}'", self.id, self.class_short, self.label)
+        };
+        let mut parts = vec![head];
         if let Some(ref d) = self.desc {
-            parts.push(format!("Desc: '{d}'"));
+            parts.push(format!("desc:'{d}'"));
         }
         if let Some(ref r) = self.resource_id {
-            parts.push(format!("ID: {r}"));
+            parts.push(format!("#{r}"));
         }
-        parts.push(format!("Center: ({}, {})", self.center[0], self.center[1]));
-        parts.join(" | ")
+        parts.push(format!("@{},{}", self.center[0], self.center[1]));
+        parts.join(" ")
     }
 }
 
@@ -327,7 +325,7 @@ pub fn parse_hierarchy_xml(
             continue;
         }
 
-        let editable = class_raw.contains("EditText");
+        let editable = class_raw.contains("EditText") || class_raw.contains("AutoComplete");
         if text.is_empty() && desc.is_empty() && !clickable && !editable {
             continue;
         }
@@ -458,10 +456,9 @@ pub fn select_element<'a>(elements: &'a [UiElement], selector: &str) -> Option<&
     if let Some(idx_str) = sel.strip_prefix('#') {
         if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
             if let Ok(target_id) = idx_str.parse::<usize>() {
-                if let Some(el) = elements.iter().find(|e| e.id == target_id) {
-                    return Some(el);
-                }
+                return elements.iter().find(|e| e.id == target_id);
             }
+            return None;
         }
     }
 

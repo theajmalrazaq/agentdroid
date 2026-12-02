@@ -254,8 +254,9 @@ class CompoundPipeline:
 
             # 3. Set clipboard if requested
             if spec.set_clipboard is not None:
-                self.helper.action("clipboard", text=spec.set_clipboard)
-                self.adb.set_clipboard(spec.set_clipboard)
+                clip_res = self.helper.action("clipboard", text=spec.set_clipboard)
+                if not clip_res.get("success"):
+                    self.adb.set_clipboard(spec.set_clipboard)
 
             # 4. Install APKs (from local file, URL, or F-Droid query/package) & auto-grant permissions
             opened_packages: set[str] = set()
@@ -353,7 +354,7 @@ class CompoundPipeline:
                         "wait_gone", "wait-gone", "wait_stable",
                     )
                     if not passive and not next_waits:
-                        time.sleep(0.50 if act_type in ("type", "fill") else 0.06)
+                        time.sleep(0.10 if act_type in ("type", "fill") else 0.04)
                 elif not passive and (spec.pull_files or spec.assert_texts or spec.post_shell):
                     time.sleep(0.25)
 

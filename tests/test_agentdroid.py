@@ -285,7 +285,7 @@ class TestArtemisEngineAndMcp(unittest.TestCase):
         res = engine.get_screen_data()
         self.assertIn("[#1]", res["formatted_text"])
         self.assertIn("Network & internet", res["formatted_text"])
-        self.assertIn("Center: (540, 400)", res["formatted_text"])
+        self.assertIn("@540,400", res["formatted_text"])
         self.assertIn("[#2]", res["formatted_text"])
 
     def test_engine_action_burst_execution(self) -> None:
@@ -1384,6 +1384,102 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
             clean_after=False,
         )
         self.assertEqual(out["result"]["hit"], 2)
+
+    def test_codemode_allows_preinjected_imports_and_blocks_others(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        out = execute_codemode(
+            adb,
+            engine,
+            "import re\nimport json\nreturn {'ok': bool(re.match('a', 'abc')), 'j': json.dumps([1])}",
+            clean_after=False,
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["result"], {"ok": True, "j": "[1]"})
+
+        bad = execute_codemode(adb, engine, "import sys\nreturn sys.version", clean_after=False)
+        self.assertFalse(bad["ok"])
+        self.assertIn("ImportError", bad["error"])
+
+    def test_selector_missing_numeric_index_does_not_fall_through(self) -> None:
+        from agentdroid.helper import AccessibilityHelperClient, select_ui_element
+
+        elements = [
+            {"id": 1, "class": "TextView", "label": "Total: $99.00", "center": [100, 100]},
+        ]
+        self.assertIsNone(select_ui_element(elements, "#99"))
+
+        xml = (
+            '<hierarchy><node package="org.demo" class="android.widget.AutoCompleteTextView" '
+            'text="City" bounds="[0,0][400,100]" /></hierarchy>'
+        )
+        parsed, _, _, _, err = AccessibilityHelperClient._parse_hierarchy_xml(xml, 20)
+        self.assertIsNone(err)
+        self.assertTrue(parsed[0]["editable"])
+        self.assertEqual(select_ui_element(parsed, "edit:City")["id"], 1)
+
+    def test_ensure_ready_skips_eager_fast_dump_and_compact_formatted_text(self) -> None:
+        from agentdroid.adb import AdbDevice
+        from agentdroid.engine import AndroidEngine
+
+        adb = AdbDevice(serial="127.0.0.1:5555")
+        engine = AndroidEngine(adb)
+        engine.helper.ping = MagicMock(return_value={"success": True, "authenticated": True})
+        engine.helper._ensure_fast_dump = MagicMock()
+        self.assertTrue(engine.helper.ensure_ready())
+        engine.helper._ensure_fast_dump.assert_not_called()
+
+        engine.helper.dump_compact_ui = MagicMock(
+            return_value={
+                "elements": [
+                    {
+                        "id": 1,
+                        "class": "Button",
+                        "label": "Save",
+                        "resource_id": "btn_save",
+                        "center": [100, 200],
+                    }
+                ]
+            }
+        )
+        ui = engine.get_screen_data()
+        self.assertEqual(ui["formatted_text"], "[#1] Button: 'Save' #btn_save @100,200")
+
+    def test_wait_change_forwards_prev_sig_to_rust(self) -> None:
+        from agentdroid.adb import AdbDevice
+        from agentdroid.engine import AndroidEngine
+
+        adb = AdbDevice(serial="127.0.0.1:5555", use_rust=True)
+        engine = AndroidEngine(adb)
+        engine._last_ui_blob = "old_screen_blob"
+        engine.helper.ensure_ready = MagicMock(return_value=True)
+        with patch("agentdroid.rust_bridge.wait_condition", return_value={"success": True}) as mock_wait:
+            res = engine.execute_action({"type": "wait_change", "timeout": 3.0})
+        self.assertTrue(res["success"])
+        self.assertEqual(mock_wait.call_args.kwargs.get("prev_sig"), "old_screen_blob")
+
+    def test_codemode_sandbox_supports_tap_and_swipe(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        out = execute_codemode(
+            adb,
+            engine,
+            'phone.tap(308, 770)\nphone.tap_pct(50, 40)\nphone.swipe(100, 500, 100, 200, 250)\nreturn {"ok": True}',
+            clean_after=False,
+        )
+        self.assertTrue(out["ok"])
+        calls = [c.args[0] for c in engine.execute_action.call_args_list]
+        self.assertEqual(calls[0], {"type": "tap", "x": 308.0, "y": 770.0})
+        self.assertEqual(calls[1], {"type": "tap_pct", "x": 50.0, "y": 40.0})
+        self.assertEqual(
+            calls[2],
+            {"type": "swipe", "x1": 100.0, "y1": 500.0, "x2": 100.0, "y2": 200.0, "duration_ms": 250},
+        )
 
 
 if __name__ == "__main__":

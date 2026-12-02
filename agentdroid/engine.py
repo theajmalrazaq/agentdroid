@@ -7,7 +7,6 @@ Single source of truth for UI action parsing and execution.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
@@ -281,7 +280,7 @@ class AndroidEngine:
         )
         elements = ui.get("elements") or []
 
-        # Build Artemis-style minimal readable list for AI agents
+        # Build compact, token-efficient element list for AI agents
         formatted_lines = []
         for el in elements:
             idx = el.get("id")
@@ -291,13 +290,14 @@ class AndroidEngine:
             desc = el.get("desc")
             res_id = el.get("resource_id")
 
-            parts = [f"[#{idx}]", f"{cls}: '{label}'" if label else cls]
+            head = f"[#{idx}] {cls}: '{label}'" if label else f"[#{idx}] {cls}"
+            parts = [head]
             if desc and desc != label:
-                parts.append(f"Desc: '{desc}'")
+                parts.append(f"desc:'{desc}'")
             if res_id:
-                parts.append(f"ID: {res_id}")
-            parts.append(f"Center: ({center[0]}, {center[1]})")
-            formatted_lines.append(" | ".join(parts))
+                parts.append(f"#{res_id}")
+            parts.append(f"@{center[0]},{center[1]}")
+            formatted_lines.append(" ".join(parts))
 
         ui["formatted_text"] = "\n".join(formatted_lines)
         return ui
@@ -614,6 +614,7 @@ class AndroidEngine:
                     mode=mode,
                     patterns=patterns,
                     timeout_sec=timeout,
+                    prev_sig=prev_sig,
                 )
                 if res is not None:
                     return res
@@ -689,8 +690,9 @@ class AndroidEngine:
                 max_elements=100,
                 allow_sparse_fallback=(elapsed >= 1.5),
             )
-            blob = json.dumps(ui.get("elements", []), ensure_ascii=False).lower()
+            blob = self._elements_search_blob(ui.get("elements") or [])
             if needle in blob:
+                self._last_ui_blob = blob
                 return True
             time.sleep(0.2)
         return False
