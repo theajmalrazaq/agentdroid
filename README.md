@@ -38,14 +38,15 @@ Built on [Redroid](https://github.com/remote-android/redroid-doc) (Dockerized An
 
 Measured live on local Redroid (`127.0.0.1:5555`, 1080×2400 @ 440 DPI). Zero-shot rows include `agy` CLI turn latency; direct `mobile_codemode` MCP rows measure device execution time inside an active agent session:
 
-| Task Prompt | Mode | Time | Tokens Used | Steps | Result |
+| Task Prompt | Mode | Time | Tokens Used | Steps / Turns | Result |
 |---|---|---:|---:|---:|---|
-| *"Set phone font size to maximum"* (`SC11_002`) | Zero-shot (`agy` + Code Mode) | 91.04 s | 91,844 | 2 | ✅ `font_scale=1.3` |
-| *"Switch phone to dark mode"* (`SC09_002`) | Zero-shot (`agy` + Code Mode) | 67.89 s | 65,580 | 2 | ✅ `night mode: yes` |
-| *"Calculate 327 × 48 - 159 in Calculator"* (`SC06_003`) | Zero-shot (`agy` + Code Mode) | 59.14 s | 77,380 | 3 | ✅ `15537` |
-| *"Check current battery % and Wi-Fi status"* (`SC09_001`) | Zero-shot (`agy` + Code Mode) | 84.07 s | 76,643 | 2 | ⚠️ Answered (`25%`, `Wi-Fi Off`)* |
-| *10-task multi-app suite (Settings, Clock, Markor, Math, Calendar, Tasks, Broccoli, Audio)* | Direct `mobile_codemode` MCP | 17.41 s *(1.74 s/task)* | 1-tool MCP | 33 | ✅ **10 / 10 (100%)** |
-| *25-task multi-app suite across 16 Android apps* | Direct `mobile_codemode` MCP | 32.38 s *(1.30 s/task)* | 1-tool MCP | 55 | ✅ **24 / 25 (96%)** |
+| *"Calculate 327 × 48 - 159 in Calculator"* | Native `agy -p` headless MCP | 36.62 s | 24,186 | 1 turn | ✅ `15,537` |
+| *"Set phone font size to maximum"* (`SC11_002`) | `agy --resume` + Code Mode (`verify_task`) | 91.04 s | 91,844 | 2 steps | ✅ `font_scale=1.3` |
+| *"Switch phone to dark mode"* (`SC09_002`) | `agy --resume` + Code Mode (`verify_task`) | 67.89 s | 65,580 | 2 steps | ✅ `night mode: yes` |
+| *"Calculate 327 × 48 - 159 in Calculator"* (`SC06_003`) | `agy --resume` + Code Mode (`verify_task`) | 59.14 s | 77,380 | 3 steps | ✅ `15537` |
+| *"Check current battery % and Wi-Fi status"* (`SC09_001`) | `agy --resume` + Code Mode (`verify_task`) | 84.07 s | 76,643 | 2 steps | ⚠️ Answered (`25%`, `Wi-Fi Off`)* |
+| *10-task multi-app suite (Settings, Clock, Markor, Math, Calendar, Tasks, Broccoli, Audio)* | Direct `mobile_codemode` MCP | 17.41 s *(1.74 s/task)* | 1-tool MCP | 33 steps | ✅ **10 / 10 (100%)** |
+| *25-task multi-app suite across 16 Android apps* | Direct `mobile_codemode` MCP | 32.38 s *(1.30 s/task)* | 1-tool MCP | 55 steps | ✅ **24 / 25 (96%)** |
 
 *\*`SC09_001` answered accurately on device state, but failed PhoneHarness's trace check for PhoneHarness-specific tool names (`get_battery_status`, `get_wifi_info`).*
 
