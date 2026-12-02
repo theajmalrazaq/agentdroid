@@ -329,6 +329,22 @@ AgentDroid runs inside a local privileged Docker container with ADB bound strict
 
 ---
 
+## How AgentDroid Compares
+
+| Capability | **AgentDroid** | `phone-harness` (YC F26) | DroidRun | AppAgent / MobileAgent |
+|---|---|---|---|---|
+| **Android UI Perception** | Rust `agentdroid-fast` + Artemis Accessibility IPC | `adb uiautomator dump` + `screencap` OCR fallback | Accessibility API | Screenshots (+ grid / frame diff) |
+| **Measured UI Dump Latency** *(Redroid `127.0.0.1:5555`)* | **6.34–41.54 ms** median | **132.63–383.68 ms** (`uiautomator dump`) | — | ~500–2,000 ms (image encode + MLLM) |
+| **Agent Interface** | **1-tool MCP (`mobile_codemode`)** + compound CLI | Python heredoc CLI + Cloud MCP | Multi-tool framework | Multi-step MLLM loop |
+| **Spatial Selectors** | ✅ `below:`, `above:`, `left-of:`, `right-of:`, `near:` | ❌ | ❌ | ❌ |
+| **CAPTCHA / 2FA Handoff** | ✅ `phone.wait_for_human()` (unlocks `scrcpy` & auto-resumes) | ❌ | ❌ | ❌ |
+| **App-Card Selector Cache** | ✅ Per-package `resource_id` cache | ❌ | ❌ | ❌ |
+| **Local-First (No Cloud Keys)** | ✅ Headless Redroid + Docker | Local ADB / iOS or Cloud | Partial (cloud LLM) | ❌ Requires cloud MLLM |
+| **iOS Support** | ❌ Android only | ✅ macOS iPhone Mirroring + Cloud | ❌ | ❌ |
+| **License** | Apache-2.0 | MIT | Open-source | Open-source |
+
+---
+
 ## Repository Structure
 
 ```
