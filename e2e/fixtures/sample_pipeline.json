@@ -1,0 +1,15 @@
+{
+  "serial": "sim-redroid-30",
+  "headless": true,
+  "auto_provision": false,
+  "launch_target": "com.example.notes",
+  "ui_actions": [
+    {"type": "click", "selector": "#next_btn"},
+    {"type": "fill", "selector": "#note_input", "text": "Pipeline note"}
+  ],
+  "wait_for_text": ["Dashboard"],
+  "assert_texts": ["Pipeline note"],
+  "check_crashes": true,
+  "dump_ui": true,
+  "clean_after": true
+}

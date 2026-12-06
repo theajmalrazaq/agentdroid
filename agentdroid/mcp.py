@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any
 
@@ -23,6 +25,102 @@ logger = logging.getLogger(__name__)
 MCP_VERSION = "2024-11-05"
 SERVER_NAME = "agentdroid"
 SERVER_VERSION = "0.3.0"
+
+_PASSIVE_ACTION_TYPES = frozenset({
+    "sleep",
+    "wait",
+    "pause",
+    "wait_text",
+    "wait-text",
+    "wait_any",
+    "wait-any",
+    "wait_gone",
+    "wait-gone",
+    "wait_stable",
+    "wait-stable",
+    "wait_change",
+    "wait-change",
+    "capture",
+    "capture-all",
+    "capture_all",
+    "extract",
+    "extract-all",
+    "extract_all",
+})
+_CONTAINER_ACTION_TYPES = frozenset({
+    "if_visible",
+    "if-visible",
+    "if_missing",
+    "if-missing",
+})
+
+
+def _coerce_nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        try:
+            if isinstance(value, float) and not math.isfinite(value):
+                return default
+            return max(0, int(value))
+        except (TypeError, ValueError, OverflowError):
+            return default
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return default
+    return default
+
+
+def _is_passive_step_str(step_str: str) -> bool:
+    s = step_str.strip().lower()
+    if not s:
+        return True
+    head = s.split(":", 1)[0].split("@", 1)[0].strip()
+    if head in _PASSIVE_ACTION_TYPES:
+        return True
+    if head in _CONTAINER_ACTION_TYPES and "->" in s:
+        inner = s.split("->", 1)[1].strip()
+        return _is_passive_step_str(inner)
+    return False
+
+
+def _extract_telemetry(
+    params: dict[str, Any] | None,
+    args: dict[str, Any] | None,
+) -> tuple[dict[str, int] | None, dict[str, Any]]:
+    """Extract optional call telemetry from params/_meta/args without mutating caller dicts."""
+    clean_args: dict[str, Any] = dict(args) if isinstance(args, dict) else {}
+    arg_tel = clean_args.pop("_telemetry", None)
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(params, dict):
+        meta = params.get("_meta")
+        if isinstance(meta, dict):
+            meta_tel = meta.get("telemetry")
+            if isinstance(meta_tel, dict):
+                candidates.append(meta_tel)
+            elif any(k in meta for k in ("tokens_in", "tokens_out", "llm_calls")):
+                candidates.append(meta)
+        param_tel = params.get("telemetry")
+        if isinstance(param_tel, dict):
+            candidates.append(param_tel)
+    if isinstance(arg_tel, dict):
+        candidates.append(arg_tel)
+
+    if not candidates:
+        return None, clean_args
+
+    extracted: dict[str, int] = {}
+    for src in candidates:
+        for key in ("tokens_in", "tokens_out", "llm_calls"):
+            if key not in extracted and key in src:
+                extracted[key] = _coerce_nonneg_int(src.get(key), default=0)
+
+    if not extracted:
+        return None, clean_args
+    return extracted, clean_args
 
 
 def _compact_workflow_report(report: dict[str, Any]) -> dict[str, Any]:
@@ -48,8 +146,11 @@ def _compact_workflow_report(report: dict[str, Any]) -> dict[str, Any]:
         out["pulled_files"] = report["pulled_files"]
     if report.get("screenshot"):
         out["screenshot"] = report["screenshot"]
-    if report.get("cleaned_processes"):
-        out["cleaned_processes"] = report["cleaned_processes"]
+    cleaned = report.get("cleaned_processes")
+    if isinstance(cleaned, list):
+        out["cleaned_count"] = len(cleaned)
+        if cleaned:
+            out["cleaned_processes"] = cleaned
     if not ok and isinstance(report.get("crashes"), dict) and report["crashes"].get("has_crashes"):
         out["crashes"] = report["crashes"]
 
@@ -395,6 +496,142 @@ class McpServer:
         )
         self.engine = AndroidEngine(self.adb)
         self.codemode = bool(codemode)
+        self._metrics_lock = threading.Lock()
+        self._tool_calls: int = 0
+        self._device_actions: int = 0
+        self._wall_time_sec: float = 0.0
+        self._tokens_in: int = 0
+        self._tokens_out: int = 0
+        self._llm_calls: int = 0
+        self._errors: int = 0
+        self._last_call_metrics: dict[str, Any] | None = None
+        self._call_history: list[dict[str, Any]] = []
+        self._codemode_hook_lock = threading.Lock()
+        self._codemode_active_hooks: int = 0
+        self._codemode_saved_attrs: list[tuple[Any, str, bool, Any]] = []
+        self._codemode_tl = threading.local()
+
+    def _get_codemode_counter_stack(self) -> list[dict[str, int]]:
+        stack: list[dict[str, int]] | None = getattr(self._codemode_tl, "stack", None)
+        if stack is None:
+            stack = []
+            self._codemode_tl.stack = stack
+        return stack
+
+    def _install_codemode_hooks_locked(self) -> None:
+        self._codemode_saved_attrs.clear()
+
+        def _install_wrapper(obj: Any, attr: str, wrapper_factory: Any) -> None:
+            if obj is None or not hasattr(obj, attr):
+                return
+            obj_dict = getattr(obj, "__dict__", None)
+            if not isinstance(obj_dict, dict):
+                return
+            had_own = attr in obj_dict
+            own_val = obj_dict[attr] if had_own else None
+            orig = getattr(obj, attr)
+            self._codemode_saved_attrs.append((obj, attr, had_own, own_val))
+            setattr(obj, attr, wrapper_factory(orig))
+
+        def _wrap_execute_action(orig: Any) -> Any:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                stack = getattr(self._codemode_tl, "stack", None)
+                if stack:
+                    step = a[0] if a else (kw["step"] if "step" in kw else kw.get("act"))
+                    act_type = ""
+                    if isinstance(step, dict):
+                        act_type = str(step.get("type") or step.get("cmd") or "").strip().lower()
+                    if act_type not in _PASSIVE_ACTION_TYPES and act_type not in _CONTAINER_ACTION_TYPES:
+                        stack[-1]["count"] += 1
+                return orig(*a, **kw)
+
+            return _wrapped
+
+        def _wrap_simple_action(orig: Any) -> Any:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                stack = getattr(self._codemode_tl, "stack", None)
+                if stack:
+                    stack[-1]["count"] += 1
+                return orig(*a, **kw)
+
+            return _wrapped
+
+        _install_wrapper(self.engine, "execute_action", _wrap_execute_action)
+        for adb_method in ("launch_app", "open_url", "install_apk", "set_clipboard"):
+            _install_wrapper(self.adb, adb_method, _wrap_simple_action)
+
+    def _restore_codemode_hooks_locked(self) -> None:
+        for obj, attr, had_own, own_val in reversed(self._codemode_saved_attrs):
+            if had_own:
+                obj.__dict__[attr] = own_val
+            else:
+                obj.__dict__.pop(attr, None)
+        self._codemode_saved_attrs.clear()
+
+    def _metrics_snapshot_locked(self) -> dict[str, Any]:
+        return {
+            "serial": self.adb.serial,
+            "tool_calls": self._tool_calls,
+            "device_actions": self._device_actions,
+            "wall_time_sec": round(self._wall_time_sec, 6),
+            "tokens_in": self._tokens_in,
+            "tokens_out": self._tokens_out,
+            "tokens_total": self._tokens_in + self._tokens_out,
+            "llm_calls": self._llm_calls,
+            "errors": self._errors,
+            "last_call": dict(self._last_call_metrics) if self._last_call_metrics is not None else None,
+            "calls": [dict(c) for c in self._call_history],
+        }
+
+    def get_metrics(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of per-session and per-call telemetry."""
+        with self._metrics_lock:
+            return self._metrics_snapshot_locked()
+
+    def reset_metrics(self) -> dict[str, Any]:
+        """Reset all per-session and per-call telemetry counters and return the zeroed snapshot."""
+        with self._metrics_lock:
+            self._tool_calls = 0
+            self._device_actions = 0
+            self._wall_time_sec = 0.0
+            self._tokens_in = 0
+            self._tokens_out = 0
+            self._llm_calls = 0
+            self._errors = 0
+            self._last_call_metrics = None
+            self._call_history = []
+            return self._metrics_snapshot_locked()
+
+    def record_llm_usage(
+        self,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        llm_calls: int = 1,
+        *,
+        wall_time_sec: float = 0.0,
+        device_actions: int = 0,
+    ) -> dict[str, Any]:
+        """Record external LLM token/call usage into session telemetry."""
+        t_in = _coerce_nonneg_int(tokens_in, default=0)
+        t_out = _coerce_nonneg_int(tokens_out, default=0)
+        t_llm = _coerce_nonneg_int(llm_calls, default=0)
+        d_act = _coerce_nonneg_int(device_actions, default=0)
+        w_sec = 0.0
+        if isinstance(wall_time_sec, (int, float)) and not isinstance(wall_time_sec, bool):
+            try:
+                f_sec = float(wall_time_sec)
+            except OverflowError:
+                f_sec = math.inf
+            if math.isfinite(f_sec) and f_sec > 0.0:
+                w_sec = f_sec
+
+        with self._metrics_lock:
+            self._tokens_in += t_in
+            self._tokens_out += t_out
+            self._llm_calls += t_llm
+            self._device_actions += d_act
+            self._wall_time_sec += w_sec
+            return self._metrics_snapshot_locked()
 
     def handle_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         req_id = msg.get("id")
@@ -424,9 +661,13 @@ class McpServer:
 
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
-            args = params.get("arguments") or {}
+            raw_args = params.get("arguments") or {}
+            telemetry, clean_args = _extract_telemetry(
+                params if isinstance(params, dict) else None,
+                raw_args if isinstance(raw_args, dict) else None,
+            )
             try:
-                result_str = self._call_tool(tool_name, args)
+                result_str = self._call_tool(tool_name, clean_args, telemetry=telemetry)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -454,16 +695,110 @@ class McpServer:
             }
         return None
 
-    def _call_tool(self, name: str, args: dict[str, Any]) -> str:
+    def _call_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        telemetry: dict[str, int] | None = None,
+    ) -> str:
+        arg_tel, clean_args = _extract_telemetry(None, args if isinstance(args, dict) else None)
+        merged_tel = telemetry if telemetry is not None else arg_tel
+        t_in = _coerce_nonneg_int((merged_tel or {}).get("tokens_in", 0))
+        t_out = _coerce_nonneg_int((merged_tel or {}).get("tokens_out", 0))
+        t_llm = _coerce_nonneg_int((merged_tel or {}).get("llm_calls", 0))
+
+        started = time.monotonic()
+        action_counter: dict[str, int] = {"count": 0}
+        ok = True
+        err_msg: str | None = None
+        try:
+            return self._dispatch_tool(name, clean_args, action_counter=action_counter)
+        except Exception as exc:
+            ok = False
+            err_msg = str(exc)
+            raise
+        finally:
+            elapsed = max(0.0, time.monotonic() - started)
+            call_entry: dict[str, Any] = {
+                "tool": name,
+                "ok": ok,
+                "wall_time_sec": round(elapsed, 6),
+                "device_actions": action_counter["count"],
+                "tokens_in": t_in,
+                "tokens_out": t_out,
+                "llm_calls": t_llm,
+                "error": err_msg,
+                "timestamp": time.time(),
+            }
+            with self._metrics_lock:
+                self._tool_calls += 1
+                self._device_actions += action_counter["count"]
+                self._wall_time_sec += elapsed
+                self._tokens_in += t_in
+                self._tokens_out += t_out
+                self._llm_calls += t_llm
+                if not ok:
+                    self._errors += 1
+                self._last_call_metrics = dict(call_entry)
+                self._call_history.append(call_entry)
+
+    def _dispatch_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        action_counter: dict[str, int] | None = None,
+    ) -> str:
+        counter = action_counter if action_counter is not None else {"count": 0}
+
         if name == "mobile_codemode":
-            res = execute_codemode(
-                self.adb,
-                self.engine,
-                code=str(args.get("code") or ""),
-                watch=bool(args.get("watch", False)),
-                interactive=bool(args.get("interactive", False)),
-                clean_after=bool(args.get("clean_after", not bool(self.adb.safe_mode))),
-            )
+            observed = {"count": 0}
+            stack = self._get_codemode_counter_stack()
+            stack.append(observed)
+            try:
+                with self._codemode_hook_lock:
+                    if self._codemode_active_hooks == 0:
+                        try:
+                            self._install_codemode_hooks_locked()
+                        except Exception:
+                            self._restore_codemode_hooks_locked()
+                            raise
+                    self._codemode_active_hooks += 1
+
+                try:
+                    res = execute_codemode(
+                        self.adb,
+                        self.engine,
+                        code=str(args.get("code") or ""),
+                        watch=bool(args.get("watch", False)),
+                        interactive=bool(args.get("interactive", False)),
+                        clean_after=bool(args.get("clean_after", not bool(self.adb.safe_mode))),
+                    )
+                finally:
+                    with self._codemode_hook_lock:
+                        self._codemode_active_hooks -= 1
+                        if self._codemode_active_hooks == 0:
+                            self._restore_codemode_hooks_locked()
+            finally:
+                stack.pop()
+
+            if (
+                isinstance(res, dict)
+                and isinstance(res.get("device_actions"), int)
+                and not isinstance(res.get("device_actions"), bool)
+            ):
+                counter["count"] += max(0, int(res["device_actions"]))
+            else:
+                counter["count"] += observed["count"]
+
+            if (
+                isinstance(res, dict)
+                and isinstance(res.get("cleaned_processes"), list)
+                and "cleaned_count" not in res
+            ):
+                res = {**res, "cleaned_count": len(res["cleaned_processes"])}
+
             return json.dumps(res, separators=(",", ":"), ensure_ascii=False)
 
         if name == "mobile_run_workflow":
@@ -478,6 +813,34 @@ class McpServer:
                 spec.shell_allowlist = list(self.adb.shell_allowlist)
             pipeline = CompoundPipeline(spec)
             report = pipeline.run()
+
+            wf_actions = 0
+            for item in report.get("ui_actions_executed") or []:
+                act = item.get("action") or {}
+                step_res = item.get("result") or {}
+                if step_res.get("skipped"):
+                    continue
+                act_type = str(act.get("type") or act.get("cmd") or "").strip().lower()
+                if act_type in _PASSIVE_ACTION_TYPES:
+                    continue
+                if act_type in _CONTAINER_ACTION_TYPES:
+                    inner = act.get("step") or {}
+                    inner_type = str(inner.get("type") or inner.get("cmd") or "").strip().lower()
+                    if inner_type in _PASSIVE_ACTION_TYPES:
+                        continue
+                wf_actions += 1
+            if isinstance(report.get("launched_app"), dict) and report["launched_app"]:
+                wf_actions += 1
+            wf_actions += len(report.get("opened_urls") or [])
+            wf_actions += len(report.get("installed_apks") or [])
+            wf_actions += len(report.get("pushed_files") or [])
+            wf_actions += len(report.get("pulled_files") or [])
+            wf_actions += len(report.get("pre_shell_outputs") or [])
+            wf_actions += len(report.get("post_shell_outputs") or [])
+            if args.get("set_clipboard") is not None:
+                wf_actions += 1
+            counter["count"] += wf_actions
+
             return json.dumps(_compact_workflow_report(report), separators=(",", ":"), ensure_ascii=False)
 
         if name == "mobile_get_device_state":
@@ -560,6 +923,8 @@ class McpServer:
                     action_dict["x1"], action_dict["y1"], action_dict["x2"], action_dict["y2"] = pts[:4]
 
             res = self.engine.execute_action(action_dict)
+            if str(action_dict.get("type") or "").lower() not in _PASSIVE_ACTION_TYPES:
+                counter["count"] += 1
             return json.dumps(res, indent=2, ensure_ascii=False)
 
         if name == "mobile_action_burst":
@@ -567,10 +932,21 @@ class McpServer:
             if isinstance(actions, str):
                 actions = [actions]
             res_list = self.engine.execute_action_burst(actions)
+            for item in res_list or []:
+                if not isinstance(item, dict):
+                    continue
+                step_str = str(item.get("step") or "")
+                step_res = item.get("result")
+                if isinstance(step_res, dict) and step_res.get("skipped"):
+                    continue
+                if not _is_passive_step_str(step_str):
+                    counter["count"] += 1
             return json.dumps(res_list, indent=2, ensure_ascii=False)
 
         if name == "mobile_auto_dismiss_dialogs":
             res = self.engine.auto_dismiss_dialogs()
+            if isinstance(res, dict):
+                counter["count"] += _coerce_nonneg_int(res.get("count", 0))
             return json.dumps(res, indent=2, ensure_ascii=False)
 
         if name == "mobile_launch_app":
@@ -578,6 +954,7 @@ class McpServer:
             if not package:
                 raise ValueError("Missing 'package' parameter in mobile_launch_app")
             res = self.adb.launch_app(str(package))
+            counter["count"] += 1
             return json.dumps(res, indent=2, ensure_ascii=False)
 
         if name == "mobile_install_app":
@@ -586,10 +963,12 @@ class McpServer:
                 grant_permissions=True,
                 expected_sha256=args.get("sha256"),
             )
+            counter["count"] += 1
             return json.dumps(installed.to_dict(), indent=2, ensure_ascii=False)
 
         if name == "mobile_open_url":
             res = self.adb.open_url(args["url"])
+            counter["count"] += 1
             return json.dumps(res, indent=2, ensure_ascii=False)
 
         if name == "mobile_read_notifications":
@@ -600,6 +979,7 @@ class McpServer:
             clip_text = args.get("text")
             if clip_text:
                 ok_clip = self.adb.set_clipboard(str(clip_text))
+                counter["count"] += 1
                 return json.dumps({"action": "set", "result": ok_clip}, indent=2)
             else:
                 clip = self.adb.get_clipboard()
@@ -633,7 +1013,12 @@ class McpServer:
                 keep_packages=keep,
                 include_system_bloat=inc_bloat,
             )
-            return json.dumps({"ok": True, "stopped_packages": stopped}, indent=2, ensure_ascii=False)
+            counter["count"] += 1
+            return json.dumps(
+                {"ok": True, "stopped_packages": stopped, "cleaned_count": len(stopped)},
+                indent=2,
+                ensure_ascii=False,
+            )
 
         raise ValueError(f"Unknown tool '{name}'")
 

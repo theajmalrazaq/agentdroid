@@ -4,15 +4,220 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::adb_wire::{adb_forward_create, adb_list_forwards, adb_shell};
+use crate::adb_wire::{adb_forward_create, adb_forward_remove, adb_list_forwards, adb_shell};
 use crate::json::{obj, parse_json, Json};
 use crate::xml_ui::{parse_hierarchy_xml, ParsedHierarchy};
 
 pub const HELPER_PORT: u16 = 18888;
 pub const INPUT_DAEMON_PORT: u16 = 18889;
 pub const FAST_DUMP_PORT: u16 = 18890;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub serial: String,
+    pub fingerprint: String,
+    pub sdk_level: u32,
+    pub is_root: bool,
+    pub has_uinput: bool,
+    pub is_redroid: bool,
+    pub has_artemis: bool,
+    pub has_input_daemon: bool,
+    pub display_ids: Vec<i32>,
+    pub ime_package: Option<String>,
+    pub screen_size: [i32; 2],
+    pub set_text_quirks: BTreeMap<String, bool>,
+    pub probed_at: i64,
+}
+
+pub fn compute_set_text_quirks(sdk_level: u32) -> BTreeMap<String, bool> {
+    let mut quirks = BTreeMap::new();
+    quirks.insert(
+        "set_text_unsupported".to_string(),
+        sdk_level > 0 && sdk_level < 21,
+    );
+    quirks.insert(
+        "needs_focus_before_set_text".to_string(),
+        sdk_level > 0 && sdk_level < 24,
+    );
+    quirks.insert("prefer_clipboard_for_multiline".to_string(), true);
+    quirks
+}
+
+impl DeviceProfile {
+    pub fn to_json(&self) -> Json {
+        let mut quirks_map = BTreeMap::new();
+        for (k, v) in &self.set_text_quirks {
+            quirks_map.insert(k.clone(), Json::Bool(*v));
+        }
+        obj(vec![
+            ("serial", Json::Str(self.serial.clone())),
+            ("fingerprint", Json::Str(self.fingerprint.clone())),
+            ("sdk_level", Json::Int(self.sdk_level as i64)),
+            ("is_root", Json::Bool(self.is_root)),
+            ("has_uinput", Json::Bool(self.has_uinput)),
+            ("is_redroid", Json::Bool(self.is_redroid)),
+            ("has_artemis", Json::Bool(self.has_artemis)),
+            ("has_input_daemon", Json::Bool(self.has_input_daemon)),
+            (
+                "display_ids",
+                Json::Arr(
+                    self.display_ids
+                        .iter()
+                        .map(|&id| Json::Int(id as i64))
+                        .collect(),
+                ),
+            ),
+            (
+                "ime_package",
+                self.ime_package
+                    .as_ref()
+                    .map(|s| Json::Str(s.clone()))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "screen_size",
+                Json::Arr(vec![
+                    Json::Int(self.screen_size[0] as i64),
+                    Json::Int(self.screen_size[1] as i64),
+                ]),
+            ),
+            ("set_text_quirks", Json::Obj(quirks_map)),
+            ("probed_at", Json::Int(self.probed_at)),
+        ])
+    }
+
+    pub fn from_json(v: &Json) -> Option<Self> {
+        let serial = v.get_str("serial")?.trim().to_string();
+        if serial.is_empty() {
+            return None;
+        }
+        let fingerprint = v.get_str("fingerprint").unwrap_or("").to_string();
+        let sdk_level = v.get_i64("sdk_level").unwrap_or(0).max(0) as u32;
+        let is_root = v.get_bool("is_root").unwrap_or(false);
+        let has_uinput = v.get_bool("has_uinput").unwrap_or(false);
+        let is_redroid = v.get_bool("is_redroid").unwrap_or(false);
+        let has_artemis = v.get_bool("has_artemis").unwrap_or(false);
+        let has_input_daemon = v.get_bool("has_input_daemon").unwrap_or(false);
+        let mut display_ids: Vec<i32> = v
+            .get("display_ids")
+            .and_then(Json::as_arr)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_i64)
+                    .map(|n| n as i32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if display_ids.is_empty() {
+            display_ids.push(0);
+        }
+        let ime_package = v
+            .get_str("ime_package")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let screen_arr = v.get("screen_size").and_then(Json::as_arr);
+        let sw = screen_arr
+            .and_then(|a| a.first())
+            .and_then(Json::as_i64)
+            .unwrap_or(1080) as i32;
+        let sh = screen_arr
+            .and_then(|a| a.get(1))
+            .and_then(Json::as_i64)
+            .unwrap_or(2400) as i32;
+        let screen_size = if sw > 0 && sh > 0 {
+            [sw, sh]
+        } else {
+            [1080, 2400]
+        };
+        let mut set_text_quirks = match v.get("set_text_quirks") {
+            Some(Json::Obj(m)) => {
+                let mut out = BTreeMap::new();
+                for (k, val) in m {
+                    if let Some(b) = val.as_bool() {
+                        out.insert(k.clone(), b);
+                    }
+                }
+                out
+            }
+            _ => BTreeMap::new(),
+        };
+        if set_text_quirks.is_empty() {
+            set_text_quirks = compute_set_text_quirks(sdk_level);
+        }
+        let probed_at = v.get_i64("probed_at").unwrap_or(0);
+        Some(Self {
+            serial,
+            fingerprint,
+            sdk_level,
+            is_root,
+            has_uinput,
+            is_redroid,
+            has_artemis,
+            has_input_daemon,
+            display_ids,
+            ime_package,
+            screen_size,
+            set_text_quirks,
+            probed_at,
+        })
+    }
+}
+
+pub fn sanitize_serial(serial: &str) -> String {
+    let mut out = String::with_capacity(serial.len());
+    for ch in serial.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn profile_cache_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("AGENTDROID_PROFILES_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".cache/agentdroid/profiles")
+}
+
+pub fn load_profile_from_dir(dir: &Path, serial: &str) -> Option<DeviceProfile> {
+    let path = dir.join(format!("{}.json", sanitize_serial(serial)));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let json = parse_json(&raw).ok()?;
+    let prof = DeviceProfile::from_json(&json)?;
+    if prof.serial == serial {
+        Some(prof)
+    } else {
+        None
+    }
+}
+
+pub fn save_profile_to_dir(dir: &Path, profile: &DeviceProfile) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create profiles dir: {e}"))?;
+    let safe = sanitize_serial(&profile.serial);
+    let path = dir.join(format!("{safe}.json"));
+    let tmp = dir.join(format!(".{safe}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, profile.to_json().to_json_string())
+        .map_err(|e| format!("write profile cache: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename profile cache: {e}")
+    })
+}
 
 pub fn b64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -159,9 +364,17 @@ pub struct SessionState {
     pub input_socks: BTreeMap<String, BufReader<TcpStream>>,
     pub last_sparse_fallback: BTreeMap<String, Instant>,
     pub last_ui_sig: BTreeMap<String, String>,
+    pub profiles: BTreeMap<String, DeviceProfile>,
+    pub artemis_events_supported: BTreeMap<String, bool>,
 }
 
 impl SessionState {
+    fn is_port_in_use_by_other(&self, serial: &str, remote_port: u16, local_port: u16) -> bool {
+        self.forwards
+            .iter()
+            .any(|((s, r), &loc)| loc == local_port && (s != serial || *r != remote_port))
+    }
+
     pub fn resolve_forward(&mut self, serial: &str, remote_port: u16) -> Result<u16, String> {
         let key = (serial.to_string(), remote_port);
         if let Some(&p) = self.forwards.get(&key) {
@@ -169,6 +382,9 @@ impl SessionState {
         }
         if let Ok(list) = adb_list_forwards(serial, 2500) {
             for (loc, rem) in list {
+                if loc == rem || self.is_port_in_use_by_other(serial, rem, loc) {
+                    continue;
+                }
                 self.forwards.insert((serial.to_string(), rem), loc);
             }
             if let Some(&p) = self.forwards.get(&key) {
@@ -180,11 +396,164 @@ impl SessionState {
         Ok(loc)
     }
 
+    pub fn resolve_forward_fresh(&mut self, serial: &str, remote_port: u16) -> Result<u16, String> {
+        let had_tracked = self.forwards.contains_key(&(serial.to_string(), remote_port));
+        self.invalidate_forward(serial, remote_port);
+        if !had_tracked {
+            if let Ok(list) = adb_list_forwards(serial, 1500) {
+                for (loc, rem) in list {
+                    if rem == remote_port && loc != rem && !self.is_port_in_use_by_other(serial, rem, loc)
+                    {
+                        let _ = adb_forward_remove(serial, loc, 400);
+                    }
+                }
+            }
+        }
+        let loc = adb_forward_create(serial, remote_port, 5000)?;
+        self.forwards.insert((serial.to_string(), remote_port), loc);
+        Ok(loc)
+    }
+
     pub fn invalidate_forward(&mut self, serial: &str, remote_port: u16) {
-        self.forwards.remove(&(serial.to_string(), remote_port));
+        if let Some(loc) = self.forwards.remove(&(serial.to_string(), remote_port)) {
+            let _ = adb_forward_remove(serial, loc, 400);
+        }
         if remote_port == INPUT_DAEMON_PORT {
             self.input_socks.remove(serial);
         }
+    }
+
+    pub fn set_profile(&mut self, serial: &str, profile: DeviceProfile) {
+        self.profiles.insert(serial.to_string(), profile);
+    }
+
+    pub fn get_or_load_profile(&mut self, serial: &str) -> Option<&DeviceProfile> {
+        if !self.profiles.contains_key(serial) {
+            let dir = profile_cache_dir();
+            if let Some(prof) = load_profile_from_dir(&dir, serial) {
+                self.profiles.insert(serial.to_string(), prof);
+            }
+        }
+        self.profiles.get(serial)
+    }
+
+    pub fn probe_profile(
+        &mut self,
+        serial: &str,
+        token: &str,
+        refresh: bool,
+    ) -> Result<DeviceProfile, String> {
+        let dir = profile_cache_dir();
+        if !refresh {
+            if let Some(cached) = self
+                .profiles
+                .get(serial)
+                .cloned()
+                .or_else(|| load_profile_from_dir(&dir, serial))
+            {
+                let live_fp = adb_shell(serial, "getprop ro.build.fingerprint", 2500)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !live_fp.is_empty() && live_fp == cached.fingerprint {
+                    self.profiles.insert(serial.to_string(), cached.clone());
+                    return Ok(cached);
+                }
+            }
+        }
+
+        let probe_cmd = concat!(
+            "printf '__FP__=%s\\n' \"$(getprop ro.build.fingerprint 2>/dev/null)\"; ",
+            "printf '__SDK__=%s\\n' \"$(getprop ro.build.version.sdk 2>/dev/null)\"; ",
+            "printf '__UID__=%s\\n' \"$(id -u 2>/dev/null)\"; ",
+            "printf '__HW__=%s\\n' \"$(getprop ro.hardware 2>/dev/null)\"; ",
+            "printf '__PROD__=%s\\n' \"$(getprop ro.product.name 2>/dev/null)\"; ",
+            "printf '__CHARS__=%s\\n' \"$(getprop ro.build.characteristics 2>/dev/null)\"; ",
+            "printf '__UINPUT__=%s\\n' \"$([ -e /dev/uinput ] && echo 1 || echo 0)\"; ",
+            "printf '__ARTEMIS_PKG__=%s\\n' \"$(pm path com.artemis.helper 2>/dev/null | head -n 1)\"; ",
+            "printf '__ACC_SVCS__=%s\\n' \"$(settings get secure enabled_accessibility_services 2>/dev/null)\"; ",
+            "printf '__ACC_ON__=%s\\n' \"$(settings get secure accessibility_enabled 2>/dev/null)\"; ",
+            "printf '__IME__=%s\\n' \"$(settings get secure default_input_method 2>/dev/null)\"; ",
+            "printf '__WMSIZE__=%s\\n' \"$(wm size 2>/dev/null | tr '\\n' ';')\"; ",
+            "printf '__DISPLAYS__=%s\\n' \"$(dumpsys display 2>/dev/null | grep -E 'DisplayDeviceInfo|mDisplayId=' | head -n 20 | tr '\\n' ';')\"; ",
+            "printf '__INP_PID__=%s\\n' \"$(ps -A -o ARGS 2>/dev/null | grep -c 'com.agentdroid.InputDaemon' || true)\""
+        );
+        let raw = adb_shell(serial, probe_cmd, 5000)?;
+        let mut kv: BTreeMap<String, String> = BTreeMap::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                kv.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        let fingerprint = kv.get("__FP__").cloned().unwrap_or_default();
+        let sdk_level = kv
+            .get("__SDK__")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let is_root = kv.get("__UID__").map(|s| s == "0").unwrap_or(false);
+        let has_uinput = kv.get("__UINPUT__").map(|s| s == "1").unwrap_or(false);
+        let is_redroid = [
+            fingerprint.as_str(),
+            kv.get("__HW__").map(String::as_str).unwrap_or(""),
+            kv.get("__PROD__").map(String::as_str).unwrap_or(""),
+            kv.get("__CHARS__").map(String::as_str).unwrap_or(""),
+        ]
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("redroid"));
+
+        let artemis_pkg = kv.get("__ARTEMIS_PKG__").map(String::as_str).unwrap_or("");
+        let acc_svcs = kv.get("__ACC_SVCS__").map(String::as_str).unwrap_or("");
+        let acc_on = kv.get("__ACC_ON__").map(String::as_str).unwrap_or("");
+        let mut has_artemis = artemis_pkg.contains("package:")
+            && acc_svcs.contains("com.artemis.helper/.ArtemisAccessibilityService")
+            && acc_on == "1";
+        if !has_artemis && self.ping_helper(serial, token, 800).is_some() {
+            has_artemis = true;
+        }
+
+        let inp_count = kv
+            .get("__INP_PID__")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut has_input_daemon = inp_count > 0;
+        if !has_input_daemon && self.input_daemon_exec(serial, token, "ping", 800).is_ok() {
+            has_input_daemon = true;
+        }
+
+        let ime_package = kv
+            .get("__IME__")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != "null" && *s != "None")
+            .and_then(|s| s.split('/').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let screen_size = parse_wm_size(kv.get("__WMSIZE__").map(String::as_str).unwrap_or(""));
+        let display_ids =
+            parse_display_ids(kv.get("__DISPLAYS__").map(String::as_str).unwrap_or(""));
+        let probed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let profile = DeviceProfile {
+            serial: serial.to_string(),
+            fingerprint,
+            sdk_level,
+            is_root,
+            has_uinput,
+            is_redroid,
+            has_artemis,
+            has_input_daemon,
+            display_ids,
+            ime_package,
+            screen_size,
+            set_text_quirks: compute_set_text_quirks(sdk_level),
+            probed_at,
+        };
+        let _ = save_profile_to_dir(&dir, &profile);
+        self.profiles.insert(serial.to_string(), profile.clone());
+        Ok(profile)
     }
 
     pub fn ping_helper(&mut self, serial: &str, token: &str, timeout_ms: u64) -> Option<Json> {
@@ -210,7 +579,13 @@ impl SessionState {
     ) -> Result<Json, String> {
         let port = self.resolve_forward(serial, HELPER_PORT)?;
         let (status, resp) =
-            http_request(port, "POST", "/action", token, Some(body_json), timeout_ms)?;
+            match http_request(port, "POST", "/action", token, Some(body_json), timeout_ms) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.invalidate_forward(serial, HELPER_PORT);
+                    return Err(e);
+                }
+            };
         if status >= 400 {
             return Err(format!("HTTP {status}: {resp}"));
         }
@@ -229,8 +604,13 @@ impl SessionState {
             let addr: SocketAddr = format!("127.0.0.1:{port}")
                 .parse()
                 .map_err(|e| format!("{e}"))?;
-            let sock = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
-                .map_err(|e| format!("input connect: {e}"))?;
+            let sock = match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.invalidate_forward(serial, INPUT_DAEMON_PORT);
+                    return Err(format!("input connect: {e}"));
+                }
+            };
             let _ = sock.set_nodelay(true);
             self.input_socks
                 .insert(serial.to_string(), BufReader::new(sock));
@@ -244,13 +624,13 @@ impl SessionState {
         let _ = reader.get_ref().set_write_timeout(Some(dur));
         let payload = format!("{token}\t{cmd_line}\n");
         if let Err(e) = reader.get_mut().write_all(payload.as_bytes()) {
-            self.input_socks.remove(serial);
+            self.invalidate_forward(serial, INPUT_DAEMON_PORT);
             return Err(format!("input write: {e}"));
         }
         let mut resp = String::new();
         match reader.read_line(&mut resp) {
             Ok(0) => {
-                self.input_socks.remove(serial);
+                self.invalidate_forward(serial, INPUT_DAEMON_PORT);
                 Err("input daemon EOF".into())
             }
             Ok(_) => {
@@ -262,7 +642,7 @@ impl SessionState {
                 }
             }
             Err(e) => {
-                self.input_socks.remove(serial);
+                self.invalidate_forward(serial, INPUT_DAEMON_PORT);
                 Err(format!("input read: {e}"))
             }
         }
@@ -309,10 +689,14 @@ impl SessionState {
                 }
             }
             if let Ok(port) = self.resolve_forward(serial, HELPER_PORT) {
-                if let Ok((200, body)) =
-                    http_request(port, "GET", "/hierarchy.xml", token, None, 2000)
-                {
-                    xml_str = body;
+                match http_request(port, "GET", "/hierarchy.xml", token, None, 2000) {
+                    Ok((200, body)) => {
+                        xml_str = body;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.invalidate_forward(serial, HELPER_PORT);
+                    }
                 }
             }
         }
@@ -324,12 +708,18 @@ impl SessionState {
         if xml_str.is_empty() || (!xml_str.contains("<hierarchy") && !xml_str.contains("<displays"))
         {
             if !allow_sparse_fallback {
+                let disp = self
+                    .profiles
+                    .get(serial)
+                    .map(|p| p.screen_size)
+                    .filter(|s| s[0] > 0 && s[1] > 0)
+                    .unwrap_or([1080, 2400]);
                 return Ok(obj(vec![
                     ("backend", Json::Str("helper".into())),
                     ("foreground", fg.unwrap_or(Json::Null)),
                     (
                         "display_size",
-                        Json::Arr(vec![Json::Int(1080), Json::Int(2400)]),
+                        Json::Arr(vec![Json::Int(disp[0] as i64), Json::Int(disp[1] as i64)]),
                     ),
                     ("element_count", Json::Int(0)),
                     ("elements", Json::Arr(vec![])),
@@ -477,6 +867,9 @@ impl SessionState {
         include_ime: bool,
         prev_sig_opt: Option<&str>,
     ) -> Result<Json, String> {
+        if mode == "settle" {
+            return self.wait_settle(serial, token, 200, timeout_sec, include_ime);
+        }
         let started = Instant::now();
         let deadline = started + Duration::from_secs_f64(timeout_sec.max(0.2));
         let needles: Vec<String> = patterns
@@ -623,6 +1016,324 @@ impl SessionState {
             poll_ms = (poll_ms + 25).min(150);
         }
     }
+
+    pub fn wait_settle(
+        &mut self,
+        serial: &str,
+        token: &str,
+        idle_ms: u64,
+        timeout_sec: f64,
+        include_ime: bool,
+    ) -> Result<Json, String> {
+        let idle_clamped = idle_ms.clamp(1, 10_000);
+        let timeout_clamped = timeout_sec.max(0.05);
+        let timeout_ms = (timeout_clamped * 1000.0).round() as u64;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs_f64(timeout_clamped);
+
+        // Tier 1: Artemis /events (cached capability check to avoid repeated 404 roundtrips)
+        if self.artemis_events_supported.get(serial) != Some(&false) {
+            if let Some(res) =
+                self.try_wait_settle_artemis(serial, token, idle_clamped, deadline, started)
+            {
+                return Ok(res);
+            }
+        }
+
+        // Tier 2: FastDump OnAccessibilityEventListener wait_settle
+        if let Some(res) =
+            self.try_wait_settle_fast_dump(serial, token, idle_clamped, timeout_ms, started)
+        {
+            return Ok(res);
+        }
+
+        // Tier 3: Adaptive stable_poll fallback
+        let mut prev_sig: Option<String> = None;
+        let mut stable_since: Option<Instant> = None;
+        let mut event_count: i64 = 0;
+        let mut poll_ms = 40u64;
+
+        loop {
+            let ui_json = self.dump_ui(serial, token, 100, include_ime, false, false)?;
+            let sig = ui_json
+                .get_str("formatted_text")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+
+            let now = Instant::now();
+            if prev_sig.as_deref() == Some(sig.as_str()) {
+                if let Some(since) = stable_since {
+                    if now.duration_since(since) >= Duration::from_millis(idle_clamped) {
+                        return Ok(wait_settle_json(
+                            true,
+                            started.elapsed().as_secs_f64(),
+                            idle_clamped,
+                            event_count,
+                            "stable_poll",
+                        ));
+                    }
+                }
+            } else {
+                if prev_sig.is_some() {
+                    event_count += 1;
+                }
+                prev_sig = Some(sig);
+                stable_since = Some(now);
+            }
+
+            if now >= deadline {
+                return Ok(wait_settle_json(
+                    false,
+                    started.elapsed().as_secs_f64(),
+                    idle_clamped,
+                    event_count,
+                    "stable_poll",
+                ));
+            }
+            let rem_deadline = deadline.saturating_duration_since(now);
+            let rem_idle = stable_since
+                .map(|s| Duration::from_millis(idle_clamped).saturating_sub(now.duration_since(s)))
+                .unwrap_or(Duration::from_millis(idle_clamped));
+            let sleep_dur = Duration::from_millis(poll_ms)
+                .min(rem_deadline)
+                .min(rem_idle.max(Duration::from_millis(10)));
+            std::thread::sleep(sleep_dur);
+            poll_ms = match poll_ms {
+                0..=40 => 80,
+                _ => 120,
+            };
+        }
+    }
+
+    fn try_wait_settle_artemis(
+        &mut self,
+        serial: &str,
+        token: &str,
+        idle_ms: u64,
+        deadline: Instant,
+        started: Instant,
+    ) -> Option<Json> {
+        let port = self.resolve_forward(serial, HELPER_PORT).ok()?;
+        let mut initial_count: Option<i64> = None;
+        let mut last_change = Instant::now();
+        let mut last_seen_pair: Option<(Option<i64>, Option<i64>)> = None;
+
+        loop {
+            let resp = http_request(port, "GET", "/events", token, None, 800);
+            let (status, body) = match resp {
+                Ok(pair) => pair,
+                Err(_) => {
+                    self.invalidate_forward(serial, HELPER_PORT);
+                    return None;
+                }
+            };
+            if status == 404 || status == 405 || status == 501 {
+                self.artemis_events_supported
+                    .insert(serial.to_string(), false);
+                return None;
+            }
+            if status != 200 {
+                return None;
+            }
+            let Ok(v) = parse_json(&body) else {
+                self.artemis_events_supported
+                    .insert(serial.to_string(), false);
+                return None;
+            };
+            let ev_ms = v.get_i64("last_event_ms");
+            let ev_cnt = v.get_i64("event_count");
+            if ev_ms.is_none() && ev_cnt.is_none() {
+                self.artemis_events_supported
+                    .insert(serial.to_string(), false);
+                return None;
+            }
+            self.artemis_events_supported
+                .insert(serial.to_string(), true);
+
+            if let Some(cnt) = ev_cnt {
+                if initial_count.is_none() {
+                    initial_count = Some(cnt);
+                }
+            }
+
+            if let Some(quiet_ms) = v.get_i64("quiet_ms") {
+                if quiet_ms >= idle_ms as i64 {
+                    let delta = ev_cnt
+                        .zip(initial_count)
+                        .map(|(cur, init)| (cur - init).max(0))
+                        .unwrap_or(0);
+                    return Some(wait_settle_json(
+                        true,
+                        started.elapsed().as_secs_f64(),
+                        idle_ms,
+                        delta,
+                        "artemis_events",
+                    ));
+                }
+            } else {
+                let cur_pair = (ev_ms, ev_cnt);
+                let changed = last_seen_pair != Some(cur_pair);
+                if changed {
+                    last_seen_pair = Some(cur_pair);
+                    last_change = Instant::now();
+                }
+                if last_change.elapsed() >= Duration::from_millis(idle_ms) {
+                    let delta = ev_cnt
+                        .zip(initial_count)
+                        .map(|(cur, init)| (cur - init).max(0))
+                        .unwrap_or(0);
+                    return Some(wait_settle_json(
+                        true,
+                        started.elapsed().as_secs_f64(),
+                        idle_ms,
+                        delta,
+                        "artemis_events",
+                    ));
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let delta = ev_cnt
+                    .zip(initial_count)
+                    .map(|(cur, init)| (cur - init).max(0))
+                    .unwrap_or(0);
+                return Some(wait_settle_json(
+                    false,
+                    started.elapsed().as_secs_f64(),
+                    idle_ms,
+                    delta,
+                    "artemis_events",
+                ));
+            }
+            let sleep_dur = Duration::from_millis(40).min(deadline.saturating_duration_since(now));
+            std::thread::sleep(sleep_dur);
+        }
+    }
+
+    fn try_wait_settle_fast_dump(
+        &mut self,
+        serial: &str,
+        token: &str,
+        idle_ms: u64,
+        timeout_ms: u64,
+        started: Instant,
+    ) -> Option<Json> {
+        let port = self.resolve_forward(serial, FAST_DUMP_PORT).ok()?;
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+        let stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            Ok(s) => s,
+            Err(_) => {
+                self.invalidate_forward(serial, FAST_DUMP_PORT);
+                return None;
+            }
+        };
+        let read_to = Duration::from_millis((timeout_ms + 1500).max(2000));
+        let _ = stream.set_read_timeout(Some(read_to));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+        let _ = stream.set_nodelay(true);
+
+        let mut reader = BufReader::new(stream);
+        let payload = format!("{token}\twait_settle\t{idle_ms}\t{timeout_ms}\n");
+        if reader.get_mut().write_all(payload.as_bytes()).is_err() {
+            self.invalidate_forward(serial, FAST_DUMP_PORT);
+            return None;
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => {
+                self.invalidate_forward(serial, FAST_DUMP_PORT);
+                return None;
+            }
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("OK ")?;
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let settled = parts[0] == "1";
+        let elapsed_sec = parts
+            .get(1)
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|ms| ms / 1000.0)
+            .unwrap_or_else(|| started.elapsed().as_secs_f64());
+        let event_count = parts
+            .get(2)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Some(wait_settle_json(
+            settled,
+            elapsed_sec,
+            idle_ms,
+            event_count,
+            "fast_dump_events",
+        ))
+    }
+}
+
+fn wait_settle_json(
+    settled: bool,
+    elapsed_sec: f64,
+    idle_ms: u64,
+    event_count: i64,
+    backend: &str,
+) -> Json {
+    obj(vec![
+        ("success", Json::Bool(settled)),
+        ("settled", Json::Bool(settled)),
+        (
+            "elapsed_sec",
+            Json::Float((elapsed_sec * 1000.0).round() / 1000.0),
+        ),
+        ("idle_ms", Json::Int(idle_ms as i64)),
+        ("event_count", Json::Int(event_count)),
+        ("backend", Json::Str(backend.to_string())),
+    ])
+}
+
+fn parse_wm_size(raw: &str) -> [i32; 2] {
+    let mut best = [1080i32, 2400i32];
+    for seg in raw.split(';') {
+        let nums = seg
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty());
+        let mut vals: Vec<i32> = Vec::new();
+        for s in nums {
+            if let Ok(n) = s.parse::<i32>() {
+                vals.push(n);
+            }
+        }
+        if vals.len() >= 2 {
+            let w = vals[vals.len() - 2];
+            let h = vals[vals.len() - 1];
+            if w > 0 && h > 0 {
+                best = [w, h];
+            }
+        }
+    }
+    best
+}
+
+fn parse_display_ids(raw: &str) -> Vec<i32> {
+    let mut ids: Vec<i32> = Vec::new();
+    let needle = "mDisplayId=";
+    let mut rest = raw;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<i32>() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        rest = after;
+    }
+    if ids.is_empty() {
+        ids.push(0);
+    }
+    ids
 }
 
 fn parsed_to_json(backend: &str, fg: Json, parsed: &ParsedHierarchy) -> Json {
@@ -706,5 +1417,331 @@ mod tests {
             load_or_create_token(Some("  abcdef012345  ")),
             "abcdef012345"
         );
+    }
+
+    #[test]
+    fn per_serial_forwards_and_input_socks_isolated() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+
+        let t1 = thread::spawn(move || {
+            if let Ok((s, _)) = l1.accept() {
+                let mut reader = BufReader::new(s);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = reader.get_mut().write_all(b"OK dev1\n");
+            }
+        });
+        let t2 = thread::spawn(move || {
+            if let Ok((s, _)) = l2.accept() {
+                let mut reader = BufReader::new(s);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = reader.get_mut().write_all(b"OK dev2\n");
+            }
+        });
+
+        let mut state = SessionState::default();
+        state
+            .forwards
+            .insert(("dev-1".to_string(), INPUT_DAEMON_PORT), p1);
+        state
+            .forwards
+            .insert(("dev-2".to_string(), INPUT_DAEMON_PORT), p2);
+
+        assert_eq!(
+            state
+                .input_daemon_exec("dev-1", "tok1", "ping", 1000)
+                .unwrap(),
+            "OK dev1"
+        );
+        assert_eq!(
+            state
+                .input_daemon_exec("dev-2", "tok2", "ping", 1000)
+                .unwrap(),
+            "OK dev2"
+        );
+
+        state.invalidate_forward("dev-1", INPUT_DAEMON_PORT);
+        assert!(!state
+            .forwards
+            .contains_key(&("dev-1".to_string(), INPUT_DAEMON_PORT)));
+        assert!(!state.input_socks.contains_key("dev-1"));
+        assert_eq!(
+            state
+                .forwards
+                .get(&("dev-2".to_string(), INPUT_DAEMON_PORT)),
+            Some(&p2)
+        );
+        assert!(state.input_socks.contains_key("dev-2"));
+
+        let _ = t1.join();
+        let _ = t2.join();
+    }
+
+    #[test]
+    fn wait_settle_fast_dump_events_settled_and_timeout() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((s, _)) = listener.accept() {
+                    let mut reader = BufReader::new(s);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with("tok\twait_settle\t150\t"));
+                    if idx == 0 {
+                        reader.get_mut().write_all(b"OK 1 152 3\n").unwrap();
+                    } else {
+                        reader.get_mut().write_all(b"OK 0 500 9\n").unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut state = SessionState::default();
+        state
+            .artemis_events_supported
+            .insert("dev-fd".to_string(), false);
+        state
+            .forwards
+            .insert(("dev-fd".to_string(), FAST_DUMP_PORT), port);
+
+        let r1 = state.wait_settle("dev-fd", "tok", 150, 2.0, false).unwrap();
+        assert_eq!(r1.get_bool("settled"), Some(true));
+        assert_eq!(r1.get_bool("success"), Some(true));
+        assert_eq!(r1.get_i64("event_count"), Some(3));
+        assert_eq!(r1.get_str("backend"), Some("fast_dump_events"));
+
+        let r2 = state.wait_settle("dev-fd", "tok", 150, 0.5, false).unwrap();
+        assert_eq!(r2.get_bool("settled"), Some(false));
+        assert_eq!(r2.get_bool("success"), Some(false));
+        assert_eq!(r2.get_i64("event_count"), Some(9));
+        assert_eq!(r2.get_str("backend"), Some("fast_dump_events"));
+
+        let _ = t.join();
+    }
+
+    #[test]
+    fn wait_settle_artemis_events_tier_and_404_caching() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 1. Artemis /events returns 200 with quiet_ms >= idle_ms
+        let l_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_ok = l_ok.local_addr().unwrap().port();
+        let t_ok = thread::spawn(move || {
+            if let Ok((mut s, _)) = l_ok.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = r#"{"last_event_ms":1000,"event_count":4,"quiet_ms":210}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut state = SessionState::default();
+        state
+            .forwards
+            .insert(("dev-art".to_string(), HELPER_PORT), p_ok);
+        let res = state
+            .wait_settle("dev-art", "tok", 200, 1.0, false)
+            .unwrap();
+        assert_eq!(res.get_bool("settled"), Some(true));
+        assert_eq!(res.get_str("backend"), Some("artemis_events"));
+        assert_eq!(state.artemis_events_supported.get("dev-art"), Some(&true));
+        let _ = t_ok.join();
+
+        // 2. Artemis /events returns 404 -> cached false, falls through to FastDump
+        let l_404 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_404 = l_404.local_addr().unwrap().port();
+        let t_404 = thread::spawn(move || {
+            if let Ok((mut s, _)) = l_404.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                s.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            }
+        });
+        let l_fd = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_fd = l_fd.local_addr().unwrap().port();
+        let t_fd = thread::spawn(move || {
+            if let Ok((s, _)) = l_fd.accept() {
+                let mut reader = BufReader::new(s);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                reader.get_mut().write_all(b"OK 1 160 1\n").unwrap();
+            }
+        });
+
+        state
+            .forwards
+            .insert(("dev-404".to_string(), HELPER_PORT), p_404);
+        state
+            .forwards
+            .insert(("dev-404".to_string(), FAST_DUMP_PORT), p_fd);
+        let res2 = state
+            .wait_settle("dev-404", "tok", 150, 1.0, false)
+            .unwrap();
+        assert_eq!(res2.get_bool("settled"), Some(true));
+        assert_eq!(res2.get_str("backend"), Some("fast_dump_events"));
+        assert_eq!(state.artemis_events_supported.get("dev-404"), Some(&false));
+        let _ = t_404.join();
+        let _ = t_fd.join();
+
+        // 3. Artemis /events without quiet_ms tracks (last_event_ms, event_count) tuple changes
+        let l_cnt = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_cnt = l_cnt.local_addr().unwrap().port();
+        let stop_cnt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cnt_clone = stop_cnt.clone();
+        let t_cnt = thread::spawn(move || {
+            let _ = l_cnt.set_nonblocking(true);
+            let mut req_idx = 0usize;
+            while !stop_cnt_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                match l_cnt.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let cnt = if req_idx == 0 { 1 } else { 2 };
+                        req_idx += 1;
+                        let body = format!(r#"{{"event_count":{cnt}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        state
+            .forwards
+            .insert(("dev-cnt".to_string(), HELPER_PORT), p_cnt);
+        let res3 = state.wait_settle("dev-cnt", "tok", 80, 1.0, false).unwrap();
+        stop_cnt.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = t_cnt.join();
+        assert_eq!(res3.get_bool("settled"), Some(true));
+        assert_eq!(res3.get_str("backend"), Some("artemis_events"));
+        assert_eq!(res3.get_i64("event_count"), Some(1));
+    }
+
+    #[test]
+    fn wait_settle_falls_back_to_stable_poll() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let l_http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_http = l_http.local_addr().unwrap().port();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+
+        let t_http = thread::spawn(move || {
+            let _ = l_http.set_nonblocking(true);
+            while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                match l_http.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.starts_with("GET /ping") {
+                            (
+                                "200 OK",
+                                r#"{"success":true,"authenticated":true,"package":"org.demo","activity":".Main"}"#,
+                            )
+                        } else if req.starts_with("GET /hierarchy.xml") {
+                            (
+                                "200 OK",
+                                r#"<hierarchy><node package="org.demo" class="android.widget.Button" text="OK" clickable="true" bounds="[10,20][110,120]" /></hierarchy>"#,
+                            )
+                        } else {
+                            ("404 Not Found", "")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut state = SessionState::default();
+        state
+            .artemis_events_supported
+            .insert("dev-poll".to_string(), false);
+        state
+            .forwards
+            .insert(("dev-poll".to_string(), HELPER_PORT), p_http);
+
+        let res = state
+            .wait_settle("dev-poll", "tok", 80, 1.0, false)
+            .unwrap();
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = t_http.join();
+
+        assert_eq!(res.get_bool("settled"), Some(true));
+        assert_eq!(res.get_bool("success"), Some(true));
+        assert_eq!(res.get_str("backend"), Some("stable_poll"));
+    }
+
+    #[test]
+    fn device_profile_json_roundtrip_and_dir_cache() {
+        let mut quirks = BTreeMap::new();
+        quirks.insert("set_text_unsupported".to_string(), false);
+        quirks.insert("needs_focus_before_set_text".to_string(), false);
+        let prof = DeviceProfile {
+            serial: "127.0.0.1:5555".to_string(),
+            fingerprint: "redroid/redroid11/11/abc".to_string(),
+            sdk_level: 30,
+            is_root: true,
+            has_uinput: true,
+            is_redroid: true,
+            has_artemis: true,
+            has_input_daemon: true,
+            display_ids: vec![0, 2],
+            ime_package: Some("com.android.inputmethod.latin".to_string()),
+            screen_size: [1080, 2400],
+            set_text_quirks: quirks,
+            probed_at: 1700000000,
+        };
+
+        let parsed = DeviceProfile::from_json(&prof.to_json()).unwrap();
+        assert_eq!(parsed, prof);
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_profiles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_profile_to_dir(&dir, &prof).unwrap();
+        let loaded = load_profile_from_dir(&dir, "127.0.0.1:5555").unwrap();
+        assert_eq!(loaded, prof);
+        assert!(load_profile_from_dir(&dir, "other:5555").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

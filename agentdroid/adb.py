@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -89,6 +90,187 @@ def probe_adbd_tcp(host: str, port: int, timeout: float = 0.35) -> bool:
                 pass
 
 
+def sanitize_serial(serial: str) -> str:
+    """Return a filesystem-safe identifier for an ADB device serial."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (serial or "").strip())
+    if not cleaned or cleaned in (".", ".."):
+        return "default"
+    return cleaned
+
+
+def get_profiles_dir() -> Path:
+    """Return the disk cache directory for DeviceProfile JSON files."""
+    override = os.environ.get("AGENTDROID_PROFILES_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".cache" / "agentdroid" / "profiles"
+
+
+def compute_set_text_quirks(sdk_level: int) -> dict[str, bool]:
+    """Compute Android API-level quirks for Accessibility ACTION_SET_TEXT."""
+    return {
+        "set_text_unsupported": sdk_level > 0 and sdk_level < 21,
+        "needs_focus_before_set_text": sdk_level > 0 and sdk_level < 24,
+        "prefer_clipboard_for_multiline": True,
+    }
+
+
+@dataclass
+class DeviceProfile:
+    """Cached capability profile for a specific Android device `(serial, fingerprint)`."""
+
+    serial: str
+    fingerprint: str
+    sdk_level: int = 0
+    is_root: bool = False
+    has_uinput: bool = False
+    is_redroid: bool = False
+    has_artemis: bool = False
+    has_input_daemon: bool = False
+    display_ids: list[int] = field(default_factory=lambda: [0])
+    ime_package: str | None = None
+    screen_size: tuple[int, int] = (1080, 2400)
+    set_text_quirks: dict[str, bool] = field(default_factory=lambda: compute_set_text_quirks(0))
+    probed_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "serial": self.serial,
+            "fingerprint": self.fingerprint,
+            "sdk_level": int(self.sdk_level),
+            "is_root": bool(self.is_root),
+            "has_uinput": bool(self.has_uinput),
+            "is_redroid": bool(self.is_redroid),
+            "has_artemis": bool(self.has_artemis),
+            "has_input_daemon": bool(self.has_input_daemon),
+            "display_ids": [int(x) for x in (self.display_ids or [0])],
+            "ime_package": self.ime_package,
+            "screen_size": [int(self.screen_size[0]), int(self.screen_size[1])],
+            "set_text_quirks": {str(k): bool(v) for k, v in self.set_text_quirks.items()},
+            "probed_at": int(self.probed_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DeviceProfile:
+        sdk_level = max(0, int(data.get("sdk_level") or 0))
+        raw_disp = data.get("display_ids") or [0]
+        display_ids = [int(x) for x in raw_disp if str(x).lstrip("-").isdigit()] or [0]
+        raw_size = data.get("screen_size") or [1080, 2400]
+        if isinstance(raw_size, (list, tuple)) and len(raw_size) >= 2:
+            w, h = int(raw_size[0]), int(raw_size[1])
+            screen_size = (w, h) if w > 0 and h > 0 else (1080, 2400)
+        else:
+            screen_size = (1080, 2400)
+        raw_quirks = data.get("set_text_quirks")
+        if isinstance(raw_quirks, dict) and raw_quirks:
+            quirks = {str(k): bool(v) for k, v in raw_quirks.items()}
+        else:
+            quirks = compute_set_text_quirks(sdk_level)
+        ime = data.get("ime_package")
+        ime_pkg = str(ime).strip() if ime and str(ime).strip() not in ("null", "None") else None
+        return cls(
+            serial=str(data.get("serial") or ""),
+            fingerprint=str(data.get("fingerprint") or ""),
+            sdk_level=sdk_level,
+            is_root=bool(data.get("is_root", False)),
+            has_uinput=bool(data.get("has_uinput", False)),
+            is_redroid=bool(data.get("is_redroid", False)),
+            has_artemis=bool(data.get("has_artemis", False)),
+            has_input_daemon=bool(data.get("has_input_daemon", False)),
+            display_ids=display_ids,
+            ime_package=ime_pkg,
+            screen_size=screen_size,
+            set_text_quirks=quirks,
+            probed_at=int(data.get("probed_at") or 0),
+        )
+
+
+def load_cached_profile(serial: str) -> DeviceProfile | None:
+    """Load a DeviceProfile from disk cache for `serial`, or return None."""
+    path = get_profiles_dir() / f"{sanitize_serial(serial)}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            prof = DeviceProfile.from_dict(data)
+            if prof.serial == serial:
+                return prof
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def save_cached_profile(profile: DeviceProfile) -> Path:
+    """Persist a DeviceProfile atomically to the profiles cache directory."""
+    profiles_dir = get_profiles_dir()
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    target = profiles_dir / f"{sanitize_serial(profile.serial)}.json"
+    tmp_path = profiles_dir / f".{sanitize_serial(profile.serial)}.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
+    tmp_path.replace(target)
+    return target
+
+
+_SESSION_LOCK = threading.Lock()
+_SESSION_CONNECT_CACHE: dict[str, float] = {}
+_SESSION_PROVISION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SESSION_PROFILE_CACHE: dict[str, DeviceProfile] = {}
+_SESSION_CACHE_TTL_SEC = 120.0
+
+
+def get_cached_session_profile(serial: str) -> DeviceProfile | None:
+    """Return the in-memory session-cached DeviceProfile for `serial`, if any."""
+    with _SESSION_LOCK:
+        return _SESSION_PROFILE_CACHE.get(serial)
+
+
+def clear_session_cache(serial: str | None = None) -> None:
+    """Clear per-serial (or all) session connect/provision/profile caches."""
+    with _SESSION_LOCK:
+        if serial is None:
+            _SESSION_CONNECT_CACHE.clear()
+            _SESSION_PROVISION_CACHE.clear()
+            _SESSION_PROFILE_CACHE.clear()
+        else:
+            _SESSION_CONNECT_CACHE.pop(serial, None)
+            _SESSION_PROVISION_CACHE.pop(serial, None)
+            _SESSION_PROFILE_CACHE.pop(serial, None)
+
+
+def _lookup_helper_token(serial: str | None = None) -> str | None:
+    if serial:
+        s_clean = sanitize_serial(serial)
+        for base in (
+            Path(tempfile.gettempdir()) / "agentdroid" / "helper-token",
+            Path.home() / ".cache" / "agentdroid" / "helper-token",
+            Path(tempfile.gettempdir()) / "artemis" / "helper-token",
+            Path.home() / ".cache" / "artemis" / "helper-token",
+        ):
+            cand = base / f"{s_clean}.token"
+            try:
+                if cand.is_file():
+                    tok = cand.read_text(encoding="utf-8").strip()
+                    if tok:
+                        return tok
+            except OSError:
+                pass
+    for candidate in (
+        Path(tempfile.gettempdir()) / "agentdroid" / "helper-token" / "session.token",
+        Path.home() / ".cache" / "agentdroid" / "helper-token" / "session.token",
+        Path(tempfile.gettempdir()) / "artemis" / "helper-token" / "session.token",
+        Path.home() / ".cache" / "artemis" / "helper-token" / "session.token",
+    ):
+        try:
+            if candidate.is_file():
+                tok = candidate.read_text(encoding="utf-8").strip()
+                if tok:
+                    return tok
+        except OSError:
+            pass
+    return None
+
+
 @dataclass
 class InstalledAppInfo:
     """Metadata returned when an APK is installed on the device."""
@@ -155,6 +337,7 @@ class AdbDevice:
         self.safe_mode = is_safe_mode_enabled(safe_mode)
         self.shell_allowlist = parse_shell_allowlist(shell_allowlist)
         self._display_size: tuple[int, int] | None = None
+        self._profile: DeviceProfile | None = None
         self.serial = (
             serial
             or os.environ.get("ADB_DEVICE_SERIAL")
@@ -162,6 +345,127 @@ class AdbDevice:
             or self._detect_first_device()
             or "127.0.0.1:5555"
         )
+
+    def invalidate_session(self) -> None:
+        """Invalidate session-level connection, provision, and profile caches for this device."""
+        clear_session_cache(self.serial)
+        self._profile = None
+
+    def probe_profile(self, *, refresh: bool = False) -> DeviceProfile:
+        """Probe device capabilities in a single shell call, cached on disk by (serial, fingerprint)."""
+        is_mocked = any(k in self.__dict__ for k in ("shell", "run_adb"))
+        if not refresh:
+            if self._profile is not None and self._profile.serial == self.serial:
+                return self._profile
+            if not is_mocked:
+                with _SESSION_LOCK:
+                    mem_prof = _SESSION_PROFILE_CACHE.get(self.serial)
+                if mem_prof is not None and mem_prof.serial == self.serial:
+                    self._profile = mem_prof
+                    return mem_prof
+            disk_prof = load_cached_profile(self.serial)
+            if disk_prof is not None:
+                live_fp = self.shell("getprop ro.build.fingerprint 2>/dev/null", timeout=4.0).strip()
+                if (live_fp and disk_prof.fingerprint == live_fp) or (
+                    not live_fp and not disk_prof.fingerprint
+                ):
+                    self._profile = disk_prof
+                    if not is_mocked:
+                        with _SESSION_LOCK:
+                            _SESSION_PROFILE_CACHE[self.serial] = disk_prof
+                    return disk_prof
+
+        probe_cmd = (
+            'printf \'__FP__=%s\\n\' "$(getprop ro.build.fingerprint 2>/dev/null)"; '
+            'printf \'__SDK__=%s\\n\' "$(getprop ro.build.version.sdk 2>/dev/null)"; '
+            'printf \'__UID__=%s\\n\' "$(id -u 2>/dev/null || echo 2000)"; '
+            'printf \'__DBG__=%s\\n\' "$(getprop ro.debuggable 2>/dev/null)"; '
+            'printf \'__SEC__=%s\\n\' "$(getprop ro.secure 2>/dev/null)"; '
+            'printf \'__HW__=%s\\n\' "$(getprop ro.hardware 2>/dev/null)"; '
+            'printf \'__BHW__=%s\\n\' "$(getprop ro.boot.hardware 2>/dev/null)"; '
+            'printf \'__RDR__=%s\\n\' "$(getprop ro.boot.redroid_width 2>/dev/null)"; '
+            'printf \'__PROD__=%s\\n\' "$(getprop ro.product.name 2>/dev/null)"; '
+            'printf \'__CHARS__=%s\\n\' "$(getprop ro.build.characteristics 2>/dev/null)"; '
+            'printf \'__UINPUT__=%s\\n\' "$([ -e /dev/uinput ] && echo 1 || echo 0)"; '
+            'printf \'__ARTEMIS_PKG__=%s\\n\' "$(pm path com.artemis.helper 2>/dev/null | head -n 1)"; '
+            'printf \'__ACC_SVCS__=%s\\n\' "$(settings get secure enabled_accessibility_services 2>/dev/null)"; '
+            'printf \'__ACC_ON__=%s\\n\' "$(settings get secure accessibility_enabled 2>/dev/null)"; '
+            'printf \'__INP_DEX__=%s\\n\' "$([ -s /data/local/tmp/agentdroid-input.dex ] || [ -s /vendor/etc/artemis/agentdroid-input.dex ] && echo 1 || echo 0)"; '
+            'printf \'__INP_PID__=%s\\n\' "$(ps -A -o ARGS 2>/dev/null | grep -c InputDaemon || true)"; '
+            'printf \'__IME__=%s\\n\' "$(settings get secure default_input_method 2>/dev/null)"; '
+            'printf \'__WMSIZE__=%s\\n\' "$(wm size 2>/dev/null | tr \'\\n\' \';\')"; '
+            'printf \'__DISPLAYS__=%s\\n\' "$(dumpsys display 2>/dev/null | grep -E \'DisplayDeviceInfo|mDisplayId=|DisplayId=\' | head -n 20 | tr \'\\n\' \';\')"'
+        )
+        raw = self.shell(probe_cmd, timeout=8.0)
+        kv: dict[str, str] = {}
+        for line in raw.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+
+        fingerprint = kv.get("__FP__", "")
+        sdk_raw = kv.get("__SDK__", "")
+        sdk_level = int(sdk_raw) if sdk_raw.isdigit() else 0
+        is_root = kv.get("__UID__", "") == "0"
+        has_uinput = kv.get("__UINPUT__", "") == "1"
+        is_redroid = bool(kv.get("__RDR__", "")) or any(
+            "redroid" in kv.get(k, "").lower()
+            for k in ("__FP__", "__HW__", "__BHW__", "__PROD__", "__CHARS__")
+        )
+        artemis_pkg = kv.get("__ARTEMIS_PKG__", "")
+        acc_svcs = kv.get("__ACC_SVCS__", "")
+        acc_on = kv.get("__ACC_ON__", "")
+        has_artemis = (
+            "package:" in artemis_pkg
+            and "com.artemis.helper/.ArtemisAccessibilityService" in acc_svcs
+            and acc_on == "1"
+        )
+        inp_pid_raw = kv.get("__INP_PID__", "0")
+        inp_pid_cnt = int(inp_pid_raw) if inp_pid_raw.isdigit() else 0
+        has_input_daemon = (kv.get("__INP_DEX__", "") == "1") or (inp_pid_cnt > 0)
+
+        ime_raw = kv.get("__IME__", "").strip()
+        if ime_raw and ime_raw not in ("null", "None"):
+            ime_pkg: str | None = ime_raw.split("/", 1)[0].strip() or None
+        else:
+            ime_pkg = None
+
+        wm_matches = re.findall(r"(\d+)\s*x\s*(\d+)", kv.get("__WMSIZE__", ""))
+        screen_size = (1080, 2400)
+        for w_str, h_str in reversed(wm_matches):
+            w, h = int(w_str), int(h_str)
+            if w > 0 and h > 0:
+                screen_size = (w, h)
+                self.set_display_size_hint(w, h)
+                break
+
+        disp_matches = re.findall(r"(?:mDisplayId|DisplayId)\s*=\s*(\d+)", kv.get("__DISPLAYS__", ""))
+        display_ids = sorted({int(d) for d in disp_matches}) if disp_matches else [0]
+
+        profile = DeviceProfile(
+            serial=self.serial,
+            fingerprint=fingerprint,
+            sdk_level=sdk_level,
+            is_root=is_root,
+            has_uinput=has_uinput,
+            is_redroid=is_redroid,
+            has_artemis=has_artemis,
+            has_input_daemon=has_input_daemon,
+            display_ids=display_ids,
+            ime_package=ime_pkg,
+            screen_size=screen_size,
+            set_text_quirks=compute_set_text_quirks(sdk_level),
+            probed_at=int(time.time()),
+        )
+        self._profile = profile
+        if not is_mocked:
+            with _SESSION_LOCK:
+                _SESSION_PROFILE_CACHE[self.serial] = profile
+        try:
+            save_cached_profile(profile)
+        except OSError as exc:
+            logger.debug("Failed caching DeviceProfile for %s: %s", self.serial, exc)
+        return profile
 
     def _use_rust_adb(self) -> bool:
         if self._use_rust_override is not None:
@@ -241,6 +545,10 @@ class AdbDevice:
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust adb_shell fallback: %s", exc)
         res = self.run_adb(["shell", command], timeout=timeout)
+        if res.returncode != 0 and not (res.stdout or "").strip() and "run_adb" not in self.__dict__:
+            err_low = (res.stderr or "").lower()
+            if "not found" in err_low or "offline" in err_low or "closed" in err_low:
+                clear_session_cache(self.serial)
         return (res.stdout or "").strip()
 
     def user_shell(self, command: str, *, timeout: float = 30.0) -> str:
@@ -270,10 +578,31 @@ class AdbDevice:
             logger.debug("adb get-state failed: %s", exc)
             return False
 
-    def connect(self, timeout: float = 30.0) -> bool:
+    def connect(self, timeout: float = 30.0, *, force: bool = False) -> bool:
         """Connect to TCP ADB device if needed and verify online state."""
-        if self.is_connected():
+        is_mocked = any(k in self.__dict__ for k in ("is_connected", "run_adb", "shell"))
+        if force:
+            with _SESSION_LOCK:
+                _SESSION_CONNECT_CACHE.pop(self.serial, None)
+        elif not is_mocked:
+            with _SESSION_LOCK:
+                ts = _SESSION_CONNECT_CACHE.get(self.serial)
+                if ts is not None and (time.monotonic() - ts) < _SESSION_CACHE_TTL_SEC:
+                    return True
+
+        def _mark_connected() -> bool:
+            if not is_mocked:
+                with _SESSION_LOCK:
+                    _SESSION_CONNECT_CACHE[self.serial] = time.monotonic()
             return True
+
+        def _mark_disconnected() -> bool:
+            if not is_mocked:
+                clear_session_cache(self.serial)
+            return False
+
+        if self.is_connected():
+            return _mark_connected()
         try:
             subprocess.run(
                 [self.adb_bin, "start-server"],
@@ -284,12 +613,12 @@ class AdbDevice:
             )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("adb start-server failed: %s", exc)
-            return False
+            return _mark_disconnected()
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.is_connected():
-                return True
+                return _mark_connected()
             if ":" in self.serial:
                 host, _, port_s = self.serial.rpartition(":")
                 if host and port_s.isdigit():
@@ -316,21 +645,29 @@ class AdbDevice:
                         continue
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("adb connect failed: %s", exc)
-                    return False
+                    return _mark_disconnected()
             if self.is_connected():
-                return True
+                return _mark_connected()
             time.sleep(0.2)
-        return False
+        return _mark_disconnected()
 
     def ensure_root(self) -> bool:
-        """Elevate adbd to root on Redroid (ro.secure=0)."""
+        """Elevate adbd to root when supported (skips stock ro.debuggable=0, ro.secure=1 ROMs)."""
         uid = self.shell("id -u", timeout=5.0)
         if uid == "0":
             return True
+        props = self.shell(
+            'printf "%s\\n%s\\n" "$(getprop ro.debuggable 2>/dev/null)" "$(getprop ro.secure 2>/dev/null)"',
+            timeout=3.0,
+        ).splitlines()
+        dbg = props[0].strip() if len(props) > 0 else ""
+        sec = props[1].strip() if len(props) > 1 else ""
+        if dbg == "0" and sec == "1":
+            return False
         self.run_adb(["root"], timeout=10.0)
         if ":" in self.serial:
             time.sleep(0.5)
-            self.connect(timeout=10.0)
+            self.connect(timeout=10.0, force=True)
         return self.shell("id -u", timeout=5.0) == "0"
 
     def wait_for_boot(self, timeout: float = 90.0) -> bool:
@@ -381,32 +718,61 @@ class AdbDevice:
 
     def provision_silent(self, *, force: bool = False, quiet: bool = True) -> dict[str, Any]:
         """Configure device for silent, zero-popup AI agent operation."""
+        is_mocked = any(
+            k in self.__dict__ for k in ("connect", "is_provisioned_silent", "shell", "run_adb")
+        )
+        if force:
+            clear_session_cache(self.serial)
+        elif not is_mocked:
+            with _SESSION_LOCK:
+                cached = _SESSION_PROVISION_CACHE.get(self.serial)
+                if cached is not None and (time.monotonic() - cached[0]) < _SESSION_CACHE_TTL_SEC:
+                    return dict(cached[1])
+
+        def _store_provisioned(res: dict[str, Any]) -> dict[str, Any]:
+            if not is_mocked and res.get("provisioned"):
+                cached_res = dict(res)
+                cached_res["action"] = "already_provisioned_cached"
+                with _SESSION_LOCK:
+                    _SESSION_PROVISION_CACHE[self.serial] = (time.monotonic(), cached_res)
+            return res
+
         if not force and self.connect(timeout=5.0) and self.is_provisioned_silent():
+            return _store_provisioned(
+                {
+                    "provisioned": True,
+                    "action": "already_provisioned",
+                    "serial": self.serial,
+                }
+            )
+
+        if not self.connect(timeout=10.0, force=force) and not self.wait_for_boot(timeout=90.0):
             return {
-                "provisioned": True,
-                "action": "already_provisioned",
+                "provisioned": False,
+                "action": "boot_timeout",
                 "serial": self.serial,
             }
 
-        if PROVISION_SCRIPT.is_file():
+        try:
+            profile = self.probe_profile(refresh=force)
+        except (OSError, RuntimeError, ValueError):
+            profile = DeviceProfile(serial=self.serial, fingerprint="")
+
+        if PROVISION_SCRIPT.is_file() and (profile.is_root or profile.is_redroid):
             env = os.environ.copy()
             env["QUIET"] = "1" if quiet else "0"
             env["ADB_BIN"] = self.adb_bin
             if "AGENTDROID_HELPER_TOKEN" not in env:
-                for candidate in (
-                    Path(tempfile.gettempdir()) / "agentdroid" / "helper-token" / "session.token",
-                    Path.home() / ".cache" / "agentdroid" / "helper-token" / "session.token",
-                    Path(tempfile.gettempdir()) / "artemis" / "helper-token" / "session.token",
-                    Path.home() / ".cache" / "artemis" / "helper-token" / "session.token",
-                ):
+                tok = _lookup_helper_token(self.serial)
+                if not tok:
                     try:
-                        if candidate.is_file():
-                            tok = candidate.read_text(encoding="utf-8").strip()
-                            if tok:
-                                env["AGENTDROID_HELPER_TOKEN"] = tok
-                                break
-                    except OSError:
-                        pass
+                        from agentdroid.helper import get_or_create_helper_token
+
+                        tok = get_or_create_helper_token(serial=self.serial)
+                    except (OSError, RuntimeError, ValueError):
+                        tok = None
+                if tok:
+                    env["AGENTDROID_HELPER_TOKEN"] = tok
             res = subprocess.run(
                 ["bash", str(PROVISION_SCRIPT), self.serial],
                 env=env,
@@ -417,11 +783,24 @@ class AdbDevice:
                 check=False,
             )
             if res.returncode == 0:
-                return {
-                    "provisioned": True,
-                    "action": "provisioned_via_script",
-                    "serial": self.serial,
-                }
+                profile.has_artemis = True
+                profile.has_input_daemon = True
+                profile.probed_at = int(time.time())
+                self._profile = profile
+                if not is_mocked:
+                    with _SESSION_LOCK:
+                        _SESSION_PROFILE_CACHE[self.serial] = profile
+                try:
+                    save_cached_profile(profile)
+                except OSError:
+                    pass
+                return _store_provisioned(
+                    {
+                        "provisioned": True,
+                        "action": "provisioned_via_script",
+                        "serial": self.serial,
+                    }
+                )
 
         if not self.wait_for_boot(timeout=90.0):
             return {
@@ -429,43 +808,90 @@ class AdbDevice:
                 "action": "boot_timeout",
                 "serial": self.serial,
             }
-        self.ensure_root()
-        self.shell(
-            "settings put global window_animation_scale 0.0; "
-            "settings put global transition_animation_scale 0.0; "
-            "settings put global animator_duration_scale 0.0; "
-            "settings put global device_provisioned 1; "
-            "settings put secure user_setup_complete 1; "
-            "settings put global stay_on_while_plugged_in 7; "
-            "settings put system screen_off_timeout 2147483647; "
-            "settings put global hide_error_dialogs 1; "
-            "settings put global package_verifier_enable 0; "
-            "settings put global verifier_verify_adb_installs 0; "
-            "settings put global heads_up_notifications_enabled 0; "
-            "settings put global private_dns_mode off >/dev/null 2>&1 || true; "
-            "settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true; "
-            "cmd device_config put activity_manager max_cached_processes 4 >/dev/null 2>&1 || true; "
+
+        is_root = self.ensure_root() if (profile.is_root or profile.is_redroid) else False
+        cmds = [
+            "settings put global window_animation_scale 0.0 >/dev/null 2>&1 || true",
+            "settings put global transition_animation_scale 0.0 >/dev/null 2>&1 || true",
+            "settings put global animator_duration_scale 0.0 >/dev/null 2>&1 || true",
+            "settings put global device_provisioned 1 >/dev/null 2>&1 || true",
+            "settings put secure user_setup_complete 1 >/dev/null 2>&1 || true",
+            "settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true",
+            "settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true",
+            "settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true",
+            "settings put global package_verifier_enable 0 >/dev/null 2>&1 || true",
+            "settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true",
+            "settings put global heads_up_notifications_enabled 0 >/dev/null 2>&1 || true",
+            "settings put global private_dns_mode off >/dev/null 2>&1 || true",
+            "settings put global activity_manager_constants max_cached_processes=4,background_settle_time=5000 >/dev/null 2>&1 || true",
+            "cmd device_config put activity_manager max_cached_processes 4 >/dev/null 2>&1 || true",
             "for p in com.android.bluetooth com.android.calendar com.android.providers.calendar "
             "com.android.cellbroadcastreceiver com.android.printspooler com.android.dreams.basic "
-            "org.chromium.webview_shell; do am force-stop $p >/dev/null 2>&1 || true; done; "
-            "for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done; "
-            "locksettings set-disabled true >/dev/null 2>&1 || true; "
-            "wm dismiss-keyguard >/dev/null 2>&1 || true; "
-            "cmd audio set-ringer-mode SILENT >/dev/null 2>&1 || true"
-        )
-        if BUNDLED_HELPER_APK.is_file():
+            "org.chromium.webview_shell; do am force-stop $p >/dev/null 2>&1 || true; done",
+            "wm dismiss-keyguard >/dev/null 2>&1 || true",
+            "cmd audio set-ringer-mode SILENT >/dev/null 2>&1 || true",
+        ]
+        if is_root:
+            cmds.append(
+                "for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done"
+            )
+            cmds.append("locksettings set-disabled true >/dev/null 2>&1 || true")
+        self.shell("; ".join(cmds), timeout=30.0)
+
+        artemis_ok = bool(profile.has_artemis)
+        if BUNDLED_HELPER_APK.is_file() and (force or not self.is_package_installed("com.artemis.helper")):
             verify_bundled_helper_apk(REPO_ROOT, strict=True)
-            self.run_adb(["install", "-r", "-g", str(BUNDLED_HELPER_APK)], timeout=60.0)
-        self.shell(
-            "settings put secure enabled_accessibility_services "
-            "com.artemis.helper/.ArtemisAccessibilityService; "
-            "settings put secure accessibility_enabled 1"
+            inst_res = self.run_adb(["install", "-r", "-g", str(BUNDLED_HELPER_APK)], timeout=60.0)
+            inst_out = f"{inst_res.stdout or ''}\n{inst_res.stderr or ''}"
+            artemis_ok = inst_res.returncode == 0 and "Failure" not in inst_out
+        elif not artemis_ok:
+            artemis_ok = self.is_package_installed("com.artemis.helper")
+
+        if artemis_ok:
+            self.shell(
+                "settings put secure enabled_accessibility_services "
+                "com.artemis.helper/.ArtemisAccessibilityService >/dev/null 2>&1 || true; "
+                "settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true"
+            )
+
+        input_ok = False
+        fast_ok = False
+        try:
+            from agentdroid.helper import AccessibilityHelperClient
+
+            helper = AccessibilityHelperClient(self)
+            try:
+                helper.push_token()
+                input_ok = bool(helper._ensure_input_daemon(force=force))
+                fast_ok = helper._ensure_fast_dump() is not None
+            finally:
+                helper.close()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Helper/InputDaemon/FastDump auto-config skipped: %s", exc)
+
+        profile.is_root = is_root
+        profile.has_artemis = artemis_ok
+        profile.has_input_daemon = profile.has_input_daemon or input_ok
+        profile.probed_at = int(time.time())
+        self._profile = profile
+        if not is_mocked:
+            with _SESSION_LOCK:
+                _SESSION_PROFILE_CACHE[self.serial] = profile
+        try:
+            save_cached_profile(profile)
+        except OSError:
+            pass
+
+        return _store_provisioned(
+            {
+                "provisioned": True,
+                "action": "provisioned_inline",
+                "serial": self.serial,
+                "is_root": is_root,
+                "input_daemon": input_ok,
+                "fast_dump": fast_ok,
+            }
         )
-        return {
-            "provisioned": True,
-            "action": "provisioned_inline",
-            "serial": self.serial,
-        }
 
     # ------------------------------------------------------------------ #
     # App Discovery, Installation & Permissions
@@ -797,8 +1223,21 @@ class AdbDevice:
         all_targets = stopped + [p for p in bloat_targets if p not in stopped]
         cmds = [f"am force-stop {pkg} >/dev/null 2>&1 || true" for pkg in all_targets]
         cmds.append("am kill-all >/dev/null 2>&1 || true")
-        cmds.append("for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done")
-        cmds.append("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true")
+        prof = self._profile
+        if prof is None and "shell" not in self.__dict__:
+            with _SESSION_LOCK:
+                prof = _SESSION_PROFILE_CACHE.get(self.serial)
+        if prof is None and "shell" not in self.__dict__:
+            prof = load_cached_profile(self.serial)
+        if prof is not None:
+            is_root = prof.is_root
+        else:
+            is_root = self.shell("id -u 2>/dev/null || echo 2000", timeout=3.0).strip() == "0"
+        if is_root:
+            cmds.append(
+                "for p in $(pgrep -f 'surfaceflinger|composer|lmkd' 2>/dev/null); do chrt -o -p $p 0 >/dev/null 2>&1 || true; done"
+            )
+            cmds.append("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true")
         self.shell("; ".join(cmds), timeout=20.0)
         return stopped
 

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import socket
 import tempfile
 import threading
@@ -24,7 +25,12 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from agentdroid.adb import AdbDevice
+from agentdroid.adb import (
+    AdbDevice,
+    DeviceProfile,
+    get_cached_session_profile,
+    sanitize_serial,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,13 +70,14 @@ _KEYCODE_MAP = {
 }
 
 
-def _resolve_shared_token_path() -> Path:
-    """Resolve the shared Artemis/AgentDroid helper session token path."""
+def _resolve_shared_token_path(serial: str | None = None) -> Path:
+    """Resolve the shared Artemis/AgentDroid helper token path (per-serial when provided)."""
+    fname = f"{sanitize_serial(serial)}.token" if (serial and serial.strip()) else "session.token"
     candidates = [
-        Path(tempfile.gettempdir()) / "agentdroid" / "helper-token" / "session.token",
-        Path.home() / ".cache" / "agentdroid" / "helper-token" / "session.token",
-        Path(tempfile.gettempdir()) / "artemis" / "helper-token" / "session.token",
-        Path.home() / ".cache" / "artemis" / "helper-token" / "session.token",
+        Path(tempfile.gettempdir()) / "agentdroid" / "helper-token" / fname,
+        Path.home() / ".cache" / "agentdroid" / "helper-token" / fname,
+        Path(tempfile.gettempdir()) / "artemis" / "helper-token" / fname,
+        Path.home() / ".cache" / "artemis" / "helper-token" / fname,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -78,12 +85,12 @@ def _resolve_shared_token_path() -> Path:
     return candidates[0]
 
 
-def get_or_create_helper_token() -> str:
-    """Read or generate the 48-hex-char session token shared with Artemis."""
+def get_or_create_helper_token(serial: str | None = None) -> str:
+    """Read or generate the 48-hex-char helper session token (isolated per serial)."""
     env_tok = os.environ.get("AGENTDROID_HELPER_TOKEN")
     if env_tok and re.fullmatch(r"[0-9a-f]{32,128}", env_tok.strip()):
         return env_tok.strip()
-    path = _resolve_shared_token_path()
+    path = _resolve_shared_token_path(serial=serial)
     try:
         if path.is_file():
             text = path.read_text(encoding="utf-8").strip()
@@ -92,14 +99,33 @@ def get_or_create_helper_token() -> str:
     except OSError:
         pass
     token = secrets.token_hex(24)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(token)
-    except OSError:
-        pass
+    fname = path.name
+    for target in (path, Path.home() / ".cache" / "agentdroid" / "helper-token" / fname):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(token)
+            break
+        except OSError:
+            continue
     return token
+
+
+_FORWARD_LOCK = threading.RLock()
+_FORWARD_REGISTRY: dict[tuple[str, int], int] = {}
+_INPUT_DAEMON_TEXT_CHUNK = 64
+_ADB_INPUT_TEXT_CHUNK = 48
+
+
+def invalidate_forward_cache(serial: str, remote_port: int | None = None) -> None:
+    """Invalidate tracked host forward port(s) for `serial`."""
+    with _FORWARD_LOCK:
+        if remote_port is None:
+            for k in [key for key in _FORWARD_REGISTRY if key[0] == serial]:
+                _FORWARD_REGISTRY.pop(k, None)
+        else:
+            _FORWARD_REGISTRY.pop((serial, remote_port), None)
 
 
 def _parse_swipe_args(params: dict[str, Any]) -> tuple[float, float, float, float, int]:
@@ -316,6 +342,7 @@ class AccessibilityHelperClient:
 
     def __init__(self, adb: AdbDevice) -> None:
         self.adb = adb
+        self.serial: str = str(getattr(adb, "serial", "") or "127.0.0.1:5555")
         self._local_port: int | None = None
         self._http_conn: http.client.HTTPConnection | None = None
         self._http_port: int | None = None
@@ -331,7 +358,7 @@ class AccessibilityHelperClient:
         self._last_ping: dict[str, Any] | None = None
         self._last_sparse_fallback_at: float = 0.0
         self._display_size: tuple[int, int] | None = None
-        self._token: str = get_or_create_helper_token()
+        self._token: str = get_or_create_helper_token(serial=self.serial)
         self._last_ui_blob: str | None = None
 
     def get_display_size(self) -> tuple[int, int]:
@@ -405,7 +432,39 @@ class AccessibilityHelperClient:
                 logger.debug("Closing input socket failed: %s", exc)
             self._input_sock = None
 
-    def _find_existing_forward(self, remote_port: int = DEVICE_PORT) -> int | None:
+    def _get_instance_forward_port(self, remote_port: int) -> int | None:
+        if remote_port == DEVICE_PORT:
+            return self._local_port
+        if remote_port == INPUT_DAEMON_PORT:
+            return self._input_local_port
+        if remote_port == FAST_DUMP_PORT:
+            return self._fast_local_port
+        return None
+
+    def _set_instance_forward_port(self, remote_port: int, local_port: int | None) -> None:
+        if remote_port == DEVICE_PORT:
+            self._local_port = local_port
+        elif remote_port == INPUT_DAEMON_PORT:
+            self._input_local_port = local_port
+        elif remote_port == FAST_DUMP_PORT:
+            self._fast_local_port = local_port
+        with _FORWARD_LOCK:
+            if local_port is None:
+                _FORWARD_REGISTRY.pop((self.serial, remote_port), None)
+            else:
+                _FORWARD_REGISTRY[(self.serial, remote_port)] = local_port
+
+    def _is_usable_forward_port(self, local_port: int, remote_port: int) -> bool:
+        if local_port <= 0 or local_port == remote_port:
+            return False
+        with _FORWARD_LOCK:
+            for (other_serial, _), other_loc in _FORWARD_REGISTRY.items():
+                if other_serial != self.serial and other_loc == local_port:
+                    return False
+        return True
+
+    def _find_all_existing_forwards(self, remote_port: int = DEVICE_PORT) -> list[int]:
+        found: list[int] = []
         if isinstance(self.adb, AdbDevice) and self.adb._use_rust_adb():
             try:
                 from agentdroid import rust_bridge
@@ -413,8 +472,14 @@ class AccessibilityHelperClient:
                 ok, pairs = rust_bridge.adb_forward_list(self.adb.serial)
                 if ok:
                     for loc, rem in pairs:
-                        if rem == remote_port:
-                            return loc
+                        if (
+                            rem == remote_port
+                            and self._is_usable_forward_port(loc, remote_port)
+                            and loc not in found
+                        ):
+                            found.append(loc)
+                    if found:
+                        return found
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust adb_forward_list fallback: %s", exc)
         res = self.adb.run_adb(["forward", "--list"], timeout=5.0)
@@ -424,41 +489,57 @@ class AccessibilityHelperClient:
                 local, remote = parts[1], parts[2]
                 if remote == f"tcp:{remote_port}" and local.startswith("tcp:"):
                     try:
-                        return int(local[4:])
+                        loc = int(local[4:])
                     except ValueError:
                         continue
-        return None
+                    if self._is_usable_forward_port(loc, remote_port) and loc not in found:
+                        found.append(loc)
+        return found
 
-    def _ensure_forward(self, remote_port: int = DEVICE_PORT) -> int:
-        if remote_port == DEVICE_PORT and self._local_port is not None:
-            return self._local_port
-        if remote_port == INPUT_DAEMON_PORT and self._input_local_port is not None:
-            return self._input_local_port
-        if remote_port == FAST_DUMP_PORT and self._fast_local_port is not None:
-            return self._fast_local_port
+    def _find_existing_forward(self, remote_port: int = DEVICE_PORT) -> int | None:
+        forwards = self._find_all_existing_forwards(remote_port=remote_port)
+        return forwards[0] if forwards else None
 
-        existing = self._find_existing_forward(remote_port=remote_port)
-        if existing is not None:
-            if remote_port == DEVICE_PORT:
-                self._local_port = existing
-            elif remote_port == INPUT_DAEMON_PORT:
-                self._input_local_port = existing
-            elif remote_port == FAST_DUMP_PORT:
-                self._fast_local_port = existing
-            return existing
+    def _ensure_forward(self, remote_port: int = DEVICE_PORT, *, force_new: bool = False) -> int:
+        if force_new:
+            inst_old = self._get_instance_forward_port(remote_port)
+            with _FORWARD_LOCK:
+                reg_old = _FORWARD_REGISTRY.pop((self.serial, remote_port), None)
+            self._set_instance_forward_port(remote_port, None)
+            old_ports: list[int] = []
+            for cand in (inst_old, reg_old):
+                if cand is not None and cand not in old_ports:
+                    old_ports.append(cand)
+            if not old_ports:
+                for loc in self._find_all_existing_forwards(remote_port=remote_port):
+                    if loc not in old_ports:
+                        old_ports.append(loc)
+            for old_port in old_ports:
+                try:
+                    self.adb.run_adb(["forward", "--remove", f"tcp:{old_port}"], timeout=3.0)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        else:
+            inst_port = self._get_instance_forward_port(remote_port)
+            if inst_port is not None:
+                with _FORWARD_LOCK:
+                    _FORWARD_REGISTRY[(self.serial, remote_port)] = inst_port
+                return inst_port
+
+            existing = self._find_existing_forward(remote_port=remote_port)
+            if existing is not None:
+                self._set_instance_forward_port(remote_port, existing)
+                return existing
 
         if isinstance(self.adb, AdbDevice) and self.adb._use_rust_adb():
             try:
                 from agentdroid import rust_bridge
 
-                ok, local_port = rust_bridge.adb_forward_create(self.adb.serial, remote_port)
+                ok, local_port = rust_bridge.adb_forward_create(
+                    self.adb.serial, remote_port, force_new=force_new
+                )
                 if ok and local_port is not None:
-                    if remote_port == DEVICE_PORT:
-                        self._local_port = local_port
-                    elif remote_port == INPUT_DAEMON_PORT:
-                        self._input_local_port = local_port
-                    elif remote_port == FAST_DUMP_PORT:
-                        self._fast_local_port = local_port
+                    self._set_instance_forward_port(remote_port, local_port)
                     return local_port
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust adb_forward_create fallback: %s", exc)
@@ -467,12 +548,7 @@ class AccessibilityHelperClient:
         port_str = (res.stdout or "").strip()
         if res.returncode == 0 and port_str.isdigit():
             local_port = int(port_str)
-            if remote_port == DEVICE_PORT:
-                self._local_port = local_port
-            elif remote_port == INPUT_DAEMON_PORT:
-                self._input_local_port = local_port
-            elif remote_port == FAST_DUMP_PORT:
-                self._fast_local_port = local_port
+            self._set_instance_forward_port(remote_port, local_port)
             return local_port
         raise RuntimeError(
             f"Could not create adb forward to tcp:{remote_port} on {self.adb.serial}: {res.stderr}"
@@ -612,13 +688,35 @@ class AccessibilityHelperClient:
                 with self._input_lock:
                     self._close_input_socket()
                 if attempt == 0:
-                    self._input_local_port = None
+                    try:
+                        self._ensure_forward(remote_port=INPUT_DAEMON_PORT, force_new=True)
+                    except (OSError, RuntimeError):
+                        self._set_instance_forward_port(INPUT_DAEMON_PORT, None)
                     if self._input_daemon_ping():
                         continue
                     if self._ensure_input_daemon(force=True):
                         continue
                 return None
         return None
+
+    def _send_input_daemon_text_b64(self, text_str: str) -> bool:
+        chunks = (
+            [
+                text_str[i : i + _INPUT_DAEMON_TEXT_CHUNK]
+                for i in range(0, len(text_str), _INPUT_DAEMON_TEXT_CHUNK)
+            ]
+            if text_str
+            else [""]
+        )
+        for chunk in chunks:
+            b64 = base64.b64encode(chunk.encode("utf-8")).decode("ascii")
+            resp = self._input_daemon_exec(
+                f"text_b64\t{b64}",
+                timeout=max(5.0, len(chunk) * 0.1 + 3.0),
+            )
+            if not resp:
+                return False
+        return True
 
     def _input_daemon_action(self, cmd: str, **params: Any) -> dict[str, Any] | None:
         c = cmd.strip().lower()
@@ -660,15 +758,9 @@ class AccessibilityHelperClient:
             text_str = str(params.get("text", ""))
             if params.get("append"):
                 self._input_daemon_exec("key\tKEYCODE_MOVE_END", timeout=1.5)
-            if text_str.isascii():
-                b64 = base64.b64encode(text_str.encode("utf-8")).decode("ascii")
-                resp = self._input_daemon_exec(
-                    f"text_b64\t{b64}",
-                    timeout=max(5.0, len(text_str) * 0.1 + 3.0),
-                )
-                if resp:
-                    return {"success": True, "backend": "input_daemon"}
-            elif hasattr(self.adb, "set_clipboard"):
+            if text_str.isascii() and self._send_input_daemon_text_b64(text_str):
+                return {"success": True, "backend": "input_daemon"}
+            if hasattr(self.adb, "set_clipboard"):
                 try:
                     if self.adb.set_clipboard(text_str):
                         resp = self._input_daemon_exec("key\tKEYCODE_PASTE", timeout=2.0)
@@ -826,6 +918,7 @@ class AccessibilityHelperClient:
         except (OSError, urllib.error.URLError, http.client.HTTPException, RuntimeError, ValueError) as exc:
             logger.debug("Helper /ping failed: %s", exc)
             self._local_port = None
+            invalidate_forward_cache(self.serial, DEVICE_PORT)
             with self._http_lock:
                 self._close_http_conn()
         self._last_ping = None
@@ -835,13 +928,19 @@ class AccessibilityHelperClient:
         """Ensure the helper APK is installed, service is bound, and HTTP server answers."""
         if self.ping() is not None:
             return True
-        # ping() clears a stale cached forward port on error; retry once before provisioning
+        # ping() clears a stale cached forward port on error; refresh forward before retrying
+        if "ping" not in self.__dict__:
+            try:
+                self._ensure_forward(remote_port=DEVICE_PORT, force_new=True)
+            except (OSError, RuntimeError):
+                pass
         if self.ping() is not None:
             return True
         prov = self.adb.provision_silent(force=False, quiet=True)
         self._local_port = None
         self._input_local_port = None
         self._fast_local_port = None
+        invalidate_forward_cache(self.serial)
         with self._http_lock:
             self._close_http_conn()
         with self._input_lock:
@@ -852,14 +951,84 @@ class AccessibilityHelperClient:
             if self.ping() is not None:
                 return True
             time.sleep(0.4)
-        if isinstance(prov, dict) and prov.get("action") == "already_provisioned":
+        if isinstance(prov, dict) and prov.get("action") in (
+            "already_provisioned",
+            "already_provisioned_cached",
+        ):
             self.adb.provision_silent(force=True, quiet=True)
             self._local_port = None
+            invalidate_forward_cache(self.serial, DEVICE_PORT)
             for _ in range(3):
                 if self.ping() is not None:
                     return True
                 time.sleep(0.4)
         return False
+
+    def _get_device_profile(self) -> DeviceProfile | None:
+        if not isinstance(self.adb, AdbDevice):
+            return None
+        if self.adb._profile is not None:
+            return self.adb._profile
+        return get_cached_session_profile(self.adb.serial)
+
+    def _move_cursor_to_end(self) -> None:
+        resp = self._input_daemon_exec("key\tKEYCODE_MOVE_END", timeout=1.5)
+        if not resp:
+            self.adb.shell("input keyevent KEYCODE_MOVE_END")
+
+    def _perform_type_action(self, text: str, *, append: bool = False) -> dict[str, Any]:
+        """3-tier Unicode text input chain: Artemis SET_TEXT -> InputDaemon/Clipboard -> chunked input text."""
+        profile = self._get_device_profile()
+        quirks = profile.set_text_quirks if profile is not None else {}
+        skip_set_text = bool(quirks.get("set_text_unsupported"))
+
+        # Tier 1: Artemis Accessibility ACTION_SET_TEXT (skipped if SDK < 21 quirk)
+        if not skip_set_text and self.ensure_ready():
+            try:
+                res = self._request(
+                    "POST",
+                    "/action",
+                    {"cmd": "type", "text": text, "append": append},
+                    timeout=5.0,
+                )
+                if res.get("success"):
+                    res.setdefault("backend", "helper_ipc")
+                    return res
+            except (OSError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+                logger.debug("Helper /action failed for type: %s", exc)
+
+        moved_end = False
+        # Tier 2a: Chunked InputDaemon text_b64 fast path for ASCII
+        if text.isascii():
+            if append:
+                self._move_cursor_to_end()
+                moved_end = True
+            if self._send_input_daemon_text_b64(text):
+                return {"success": True, "backend": "input_daemon"}
+
+        # Tier 2b: Clipboard paste (supports full Unicode: emoji, CJK, accents, quotes, newlines)
+        if append and not moved_end:
+            self._move_cursor_to_end()
+            moved_end = True
+        if hasattr(self.adb, "set_clipboard"):
+            try:
+                if self.adb.set_clipboard(text):
+                    resp = self._input_daemon_exec("key\tKEYCODE_PASTE", timeout=2.0)
+                    if resp:
+                        return {"success": True, "backend": "input_daemon_paste"}
+                    self.adb.shell("input keyevent KEYCODE_PASTE")
+                    return {"success": True, "backend": "adb_clipboard_paste"}
+            except (OSError, RuntimeError) as exc:
+                logger.debug("Clipboard paste fallback failed: %s", exc)
+
+        # Tier 3: Bounded chunked `adb shell input text` with shlex.quote
+        return self._fallback_adb_action(
+            "type",
+            text=text,
+            append=append,
+            _moved_end=moved_end,
+            _skip_clipboard=True,
+        )
 
     def action(self, cmd: str, **params: Any) -> dict[str, Any]:
         """Execute a low-latency action via InputDaemon (touch/gesture) or Accessibility Helper (/action)."""
@@ -868,6 +1037,11 @@ class AccessibilityHelperClient:
             res = self._input_daemon_action(c, **params)
             if res is not None:
                 return res
+        if c == "type":
+            return self._perform_type_action(
+                str(params.get("text", "")),
+                append=bool(params.get("append", False)),
+            )
 
         if self.ensure_ready():
             payload = {"cmd": cmd, **params}
@@ -879,7 +1053,7 @@ class AccessibilityHelperClient:
             except (OSError, urllib.error.URLError, RuntimeError, ValueError) as exc:
                 logger.debug("Helper /action failed for %s: %s", cmd, exc)
 
-        if c in ("global", "type"):
+        if c == "global":
             res = self._input_daemon_action(c, **params)
             if res is not None:
                 return res
@@ -902,19 +1076,27 @@ class AccessibilityHelperClient:
             self.adb.shell(f"input swipe {int(sx1)} {int(sy1)} {int(sx2)} {int(sy2)} {dur}")
             return {"success": True, "backend": "adb_input"}
         if c == "type":
-            if params.get("append"):
-                self._input_daemon_action("global", action="MOVE_END")
+            if params.get("append") and not params.get("_moved_end"):
+                self._move_cursor_to_end()
             text = str(params.get("text", ""))
-            if hasattr(self.adb, "set_clipboard"):
+            if not params.get("_skip_clipboard") and hasattr(self.adb, "set_clipboard"):
                 try:
                     if self.adb.set_clipboard(text):
                         self.adb.shell("input keyevent KEYCODE_PASTE")
                         return {"success": True, "backend": "adb_clipboard_paste"}
                 except (OSError, RuntimeError) as exc:
                     logger.debug("ADB clipboard paste fallback failed: %s", exc)
-            escaped = text.replace(" ", "%s").replace("'", "")
-            self.adb.shell(f"input text '{escaped}'")
-            return {"success": True, "backend": "adb_input"}
+            lines = text.split("\n")
+            chunk_count = 0
+            for idx, line in enumerate(lines):
+                if line:
+                    for off in range(0, len(line), _ADB_INPUT_TEXT_CHUNK):
+                        chunk = line[off : off + _ADB_INPUT_TEXT_CHUNK].replace(" ", "%s")
+                        self.adb.shell(f"input text {shlex.quote(chunk)}")
+                        chunk_count += 1
+                if idx < len(lines) - 1:
+                    self.adb.shell("input keyevent KEYCODE_ENTER")
+            return {"success": True, "backend": "adb_input", "chunks": chunk_count}
         if c == "global":
             act = str(params.get("action", "")).upper()
             keycode = _KEYCODE_MAP.get(act, act if act.startswith("KEYCODE_") else f"KEYCODE_{act}")
@@ -1010,11 +1192,11 @@ class AccessibilityHelperClient:
             "error": f"Text {text_needle!r} not found after {max_scrolls} scrolls",
         }
 
-    def _ensure_fast_dump(self) -> int | None:
+    def _ensure_fast_dump(self, *, force_new: bool = False) -> int | None:
         if not isinstance(self.adb, AdbDevice):
             return None
         try:
-            port = self._ensure_forward(remote_port=FAST_DUMP_PORT)
+            port = self._ensure_forward(remote_port=FAST_DUMP_PORT, force_new=force_new)
         except (OSError, RuntimeError) as exc:
             logger.debug("FastDump forward setup failed: %s", exc)
             return None
@@ -1068,7 +1250,7 @@ class AccessibilityHelperClient:
             self._fast_sock.settimeout(timeout)
             self._fast_sock.sendall(f"{self._token}\t{cmd_line}\n".encode())
             hdr = self._fast_rfile.readline().decode("utf-8", errors="replace").strip()
-            if cmd_line == "ping":
+            if cmd_line == "ping" or cmd_line.startswith("wait_settle"):
                 return hdr
             if not hdr.startswith("OK "):
                 return ""
@@ -1092,9 +1274,135 @@ class AccessibilityHelperClient:
             except (OSError, ValueError) as exc:
                 logger.debug("FastDump XML fetch failed (attempt %d): %s", attempt + 1, exc)
                 if attempt == 0:
+                    port = self._ensure_fast_dump(force_new=True)
+                    if port is None:
+                        self._set_instance_forward_port(FAST_DUMP_PORT, None)
+                        return ""
                     continue
                 return ""
         return ""
+
+    def wait_settle(
+        self,
+        *,
+        idle_ms: int = 200,
+        timeout_sec: float = 5.0,
+        include_ime: bool = False,
+    ) -> dict[str, Any]:
+        """Wait for UI hierarchy / accessibility events to remain idle for `idle_ms`."""
+        idle_i = max(1, int(idle_ms))
+        timeout_f = max(0.05, float(timeout_sec))
+
+        # Step 1: Rust IPC (artemis_events -> fast_dump_events -> stable_poll)
+        if isinstance(self.adb, AdbDevice) and self.adb._use_rust_adb():
+            try:
+                from agentdroid import rust_bridge
+
+                res = rust_bridge.wait_settle(
+                    self.adb.serial,
+                    self._token,
+                    idle_ms=idle_i,
+                    timeout_sec=timeout_f,
+                    include_ime=include_ime,
+                )
+                if res is not None:
+                    return res
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Rust wait_settle fallback: %s", exc)
+
+        # Step 2: Direct FastDump wait_settle listener
+        port = self._ensure_fast_dump()
+        if port is not None:
+            timeout_ms = max(50, int(timeout_f * 1000))
+            for attempt in range(2):
+                try:
+                    with self._fast_lock:
+                        line = self._send_fast_dump_cmd_locked(
+                            port,
+                            f"wait_settle\t{idle_i}\t{timeout_ms}",
+                            timeout=max(2.0, timeout_f + 1.5),
+                        )
+                    if line.startswith("OK "):
+                        parts = line.split()
+                        if len(parts) >= 4:
+                            settled = parts[1] == "1"
+                            elapsed_sec = round(int(parts[2]) / 1000.0, 4)
+                            ev_count = int(parts[3])
+                            return {
+                                "success": settled,
+                                "settled": settled,
+                                "elapsed_sec": elapsed_sec,
+                                "idle_ms": idle_i,
+                                "event_count": ev_count,
+                                "backend": "fast_dump_events",
+                            }
+                    break
+                except (OSError, ValueError) as exc:
+                    logger.debug("FastDump wait_settle failed (attempt %d): %s", attempt + 1, exc)
+                    if attempt == 0:
+                        port = self._ensure_fast_dump(force_new=True)
+                        if port is None:
+                            self._set_instance_forward_port(FAST_DUMP_PORT, None)
+                            break
+                        continue
+                    break
+
+        # Step 3: Adaptive stable_poll fallback via dump_compact_ui
+        started = time.monotonic()
+        deadline = started + timeout_f
+        idle_sec = idle_i / 1000.0
+        last_sig: str | None = None
+        stable_since: float | None = None
+        changes = 0
+        poll_sec = 0.04
+
+        while True:
+            ui = self.dump_compact_ui(
+                max_elements=80,
+                allow_sparse_fallback=False,
+                include_ime=include_ime,
+            )
+            elements = ui.get("elements") or []
+            sig = json.dumps(
+                [
+                    (el.get("label"), el.get("resource_id"), el.get("center"))
+                    for el in elements
+                    if isinstance(el, dict)
+                ],
+                separators=(",", ":"),
+            )
+            now = time.monotonic()
+            if last_sig is None:
+                last_sig = sig
+                stable_since = now
+            elif sig != last_sig:
+                changes += 1
+                last_sig = sig
+                stable_since = now
+                poll_sec = 0.04
+
+            if stable_since is not None and (now - stable_since) >= idle_sec:
+                return {
+                    "success": True,
+                    "settled": True,
+                    "elapsed_sec": round(now - started, 4),
+                    "idle_ms": idle_i,
+                    "event_count": changes,
+                    "backend": "stable_poll",
+                }
+            if now >= deadline:
+                return {
+                    "success": False,
+                    "settled": False,
+                    "elapsed_sec": round(now - started, 4),
+                    "idle_ms": idle_i,
+                    "event_count": changes,
+                    "backend": "stable_poll",
+                }
+            rem_deadline = max(0.005, deadline - now)
+            rem_idle = max(0.01, idle_sec - (now - stable_since)) if stable_since is not None else poll_sec
+            time.sleep(min(poll_sec, rem_deadline, rem_idle))
+            poll_sec = min(0.12, poll_sec * 1.5)
 
     def _dump_uiautomator_xml(self) -> str:
         if isinstance(self.adb, AdbDevice):

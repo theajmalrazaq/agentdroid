@@ -79,8 +79,15 @@ class RustWorker:
         except (OSError, subprocess.SubprocessError):
             try:
                 proc.kill()
-            except OSError as exc:
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed killing Rust worker: %s", exc)
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
 
     def call(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         if os.environ.get("AGENTDROID_NO_RUST") == "1":
@@ -117,11 +124,39 @@ class RustWorker:
 
 
 _DEFAULT_WORKER = RustWorker()
-atexit.register(_DEFAULT_WORKER.close)
+_WORKERS_LOCK = threading.Lock()
+_WORKERS: dict[str, RustWorker] = {}
 
 
-def get_worker() -> RustWorker:
-    return _DEFAULT_WORKER
+def close_all_workers() -> None:
+    _DEFAULT_WORKER.close()
+    with _WORKERS_LOCK:
+        workers = list(_WORKERS.values())
+        _WORKERS.clear()
+    for w in workers:
+        w.close()
+
+
+atexit.register(close_all_workers)
+
+
+def _require_serial(serial: str) -> str:
+    s = serial.strip() if isinstance(serial, str) else ""
+    if not s:
+        raise ValueError("Missing required 'serial' field")
+    return s
+
+
+def get_worker(serial: str | None = None) -> RustWorker:
+    if serial is None or not isinstance(serial, str) or not serial.strip():
+        return _DEFAULT_WORKER
+    key = serial.strip()
+    with _WORKERS_LOCK:
+        worker = _WORKERS.get(key)
+        if worker is None:
+            worker = RustWorker()
+            _WORKERS[key] = worker
+        return worker
 
 
 def adb_devices() -> tuple[bool, str]:
@@ -132,7 +167,8 @@ def adb_devices() -> tuple[bool, str]:
 
 
 def adb_state(serial: str) -> tuple[bool, str]:
-    resp = _DEFAULT_WORKER.call({"op": "adb_state", "serial": serial})
+    s = _require_serial(serial)
+    resp = get_worker(s).call({"op": "adb_state", "serial": s})
     if resp is not None:
         if resp.get("ok"):
             return True, str(resp.get("state") or "")
@@ -141,8 +177,9 @@ def adb_state(serial: str) -> tuple[bool, str]:
 
 
 def adb_shell(serial: str, cmd: str, *, timeout_ms: int = 30000) -> tuple[bool, str]:
-    resp = _DEFAULT_WORKER.call(
-        {"op": "adb_shell", "serial": serial, "cmd": cmd, "timeout_ms": int(timeout_ms)}
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
+        {"op": "adb_shell", "serial": s, "cmd": cmd, "timeout_ms": int(timeout_ms)}
     )
     if resp and resp.get("ok"):
         return True, str(resp.get("output") or "")
@@ -150,7 +187,8 @@ def adb_shell(serial: str, cmd: str, *, timeout_ms: int = 30000) -> tuple[bool, 
 
 
 def adb_forward_list(serial: str) -> tuple[bool, list[tuple[int, int]]]:
-    resp = _DEFAULT_WORKER.call({"op": "adb_forward_list", "serial": serial})
+    s = _require_serial(serial)
+    resp = get_worker(s).call({"op": "adb_forward_list", "serial": s})
     if resp and resp.get("ok"):
         pairs = [
             (int(item["local"]), int(item["remote"]))
@@ -161,10 +199,18 @@ def adb_forward_list(serial: str) -> tuple[bool, list[tuple[int, int]]]:
     return False, []
 
 
-def adb_forward_create(serial: str, remote_port: int) -> tuple[bool, int | None]:
-    resp = _DEFAULT_WORKER.call(
-        {"op": "adb_forward_create", "serial": serial, "remote": int(remote_port)}
-    )
+def adb_forward_create(
+    serial: str, remote_port: int, *, force_new: bool = False
+) -> tuple[bool, int | None]:
+    s = _require_serial(serial)
+    payload: dict[str, Any] = {
+        "op": "adb_forward_create",
+        "serial": s,
+        "remote": int(remote_port),
+    }
+    if force_new:
+        payload["force_new"] = True
+    resp = get_worker(s).call(payload)
     if resp and resp.get("ok") and resp.get("port") is not None:
         return True, int(resp["port"])
     return False, None
@@ -206,10 +252,11 @@ def ping_helper(
     *,
     timeout_ms: int = 1500,
 ) -> tuple[bool, dict[str, Any] | None]:
-    resp = _DEFAULT_WORKER.call(
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
         {
             "op": "ping_helper",
-            "serial": serial,
+            "serial": s,
             "token": token,
             "timeout_ms": int(timeout_ms),
         }
@@ -228,15 +275,18 @@ def dump_ui(
     max_elements: int = 80,
     include_ime: bool = False,
     allow_sparse_fallback: bool = True,
+    include_systemui: bool = False,
 ) -> dict[str, Any] | None:
-    resp = _DEFAULT_WORKER.call(
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
         {
             "op": "dump_ui",
-            "serial": serial,
+            "serial": s,
             "token": token,
             "max_elements": int(max_elements),
             "include_ime": bool(include_ime),
             "allow_sparse_fallback": bool(allow_sparse_fallback),
+            "include_systemui": bool(include_systemui),
         }
     )
     if resp and resp.get("ok") and isinstance(resp.get("ui"), dict):
@@ -253,21 +303,56 @@ def wait_condition(
     timeout_sec: float = 25.0,
     include_ime: bool = False,
     prev_sig: str | None = None,
+    idle_ms: int = 200,
 ) -> dict[str, Any] | None:
+    s = _require_serial(serial)
     payload: dict[str, Any] = {
         "op": "wait",
-        "serial": serial,
+        "serial": s,
         "token": token,
         "mode": mode,
         "patterns": patterns,
         "timeout_sec": float(timeout_sec),
         "include_ime": bool(include_ime),
     }
+    if mode == "settle":
+        payload["idle_ms"] = int(idle_ms)
     if prev_sig is not None:
         payload["prev_sig"] = prev_sig
-    resp = _DEFAULT_WORKER.call(payload)
+    resp = get_worker(s).call(payload)
     if resp and resp.get("ok") and isinstance(resp.get("result"), dict):
         return resp["result"]
+    return None
+
+
+def wait_settle(
+    serial: str,
+    token: str,
+    *,
+    idle_ms: int = 200,
+    timeout_sec: float = 5.0,
+    include_ime: bool = False,
+) -> dict[str, Any] | None:
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
+        {
+            "op": "wait_settle",
+            "serial": s,
+            "token": token,
+            "idle_ms": int(idle_ms),
+            "timeout_sec": float(timeout_sec),
+            "include_ime": bool(include_ime),
+        }
+    )
+    if resp and resp.get("ok"):
+        return {
+            "success": bool(resp.get("success", resp.get("settled", False))),
+            "settled": bool(resp.get("settled", False)),
+            "elapsed_sec": float(resp.get("elapsed_sec", 0.0)),
+            "idle_ms": int(resp.get("idle_ms", idle_ms)),
+            "event_count": int(resp.get("event_count", 0)),
+            "backend": str(resp.get("backend") or "stable_poll"),
+        }
     return None
 
 
@@ -278,10 +363,11 @@ def input_cmd(
     *,
     timeout_ms: int = 3000,
 ) -> tuple[bool, str | None]:
-    resp = _DEFAULT_WORKER.call(
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
         {
             "op": "input_cmd",
-            "serial": serial,
+            "serial": s,
             "token": token,
             "cmd_line": cmd_line,
             "timeout_ms": int(timeout_ms),
@@ -292,3 +378,62 @@ def input_cmd(
     if resp.get("ok"):
         return True, str(resp.get("resp") or "OK")
     return False, str(resp.get("error") or "")
+
+
+def helper_action(
+    serial: str,
+    token: str,
+    body: dict[str, Any],
+    *,
+    timeout_ms: int = 5000,
+) -> dict[str, Any] | None:
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
+        {
+            "op": "helper_action",
+            "serial": s,
+            "token": token,
+            "body": body,
+            "timeout_ms": int(timeout_ms),
+        }
+    )
+    if resp and resp.get("ok") and isinstance(resp.get("result"), dict):
+        return resp["result"]
+    return None
+
+
+def get_profile(
+    serial: str,
+    *,
+    token: str = "",
+    refresh: bool = False,
+    probe: bool = True,
+) -> dict[str, Any] | None:
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
+        {
+            "op": "get_profile",
+            "serial": s,
+            "token": token,
+            "refresh": bool(refresh),
+            "probe": bool(probe),
+        }
+    )
+    if resp and resp.get("ok"):
+        prof = resp.get("profile")
+        return prof if isinstance(prof, dict) else None
+    return None
+
+
+def set_profile(serial: str, profile: dict[str, Any]) -> dict[str, Any] | None:
+    s = _require_serial(serial)
+    resp = get_worker(s).call(
+        {
+            "op": "set_profile",
+            "serial": s,
+            "profile": dict(profile),
+        }
+    )
+    if resp and resp.get("ok") and isinstance(resp.get("profile"), dict):
+        return resp["profile"]
+    return None

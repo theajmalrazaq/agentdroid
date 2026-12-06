@@ -9,6 +9,7 @@ return value and explicit logs re-enter the LLM context.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -16,10 +17,93 @@ import re
 import time
 from typing import Any
 
+from agentdroid import deviceops
 from agentdroid.adb import AdbDevice
 from agentdroid.app_cards import load_app_cards, record_app_card
 from agentdroid.engine import AndroidEngine, parse_do_step
 from agentdroid.watcher import LiveWatcher
+
+
+class VerifiedActionError(RuntimeError):
+    """An action ran but the screen did not prove it did what was asked."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        expected: Any = None,
+        actual: Any = None,
+        action: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.expected = expected
+        self.actual = actual
+        self.action = action
+
+
+class StallError(RuntimeError):
+    """The same action kept succeeding against an unchanged screen."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        action: str,
+        signature: str,
+        repeats: int,
+        diff: str,
+        history: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.action = action
+        self.signature = signature
+        self.repeats = repeats
+        self.diff = diff
+        self.history = history or []
+
+
+# Actions that never change the screen, so the stall watchdog must ignore them.
+_STALL_EXEMPT = frozenset({
+    "sleep",
+    "dump",
+    "capture",
+    "wait_text",
+    "wait_any",
+    "wait_gone",
+    "wait_stable",
+    "wait_for_human",
+    "notifications",
+    "app_cards",
+    "apps",
+    "clipboard",
+    "clean",
+    "device_info",
+    "setting",
+})
+
+
+def _screen_diff(before: str, after: str, *, limit: int = 8) -> str:
+    """Summarize what changed between two screen blobs for stall/failure reports."""
+    old_lines = [ln.strip() for ln in before.splitlines() if ln.strip()]
+    new_lines = [ln.strip() for ln in after.splitlines() if ln.strip()]
+    removed = [ln for ln in old_lines if ln not in new_lines]
+    added = [ln for ln in new_lines if ln not in old_lines]
+    if not removed and not added:
+        return "(screen unchanged)"
+    parts = [f"- {ln}" for ln in removed[:limit]]
+    parts += [f"+ {ln}" for ln in added[:limit]]
+    dropped = max(0, len(removed) - limit) + max(0, len(added) - limit)
+    if dropped:
+        parts.append(f"... (+{dropped} more changed lines)")
+    return "\n".join(parts)
+
+
+def _normalize_field_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _is_masked(value: str) -> bool:
+    return bool(value) and set(value) <= set("•*· \u2022")
 
 CODEMODE_TOOL_DEFINITION: dict[str, Any] = {
     "name": "mobile_codemode",

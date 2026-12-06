@@ -11,9 +11,19 @@ use adb_wire::{
     adb_devices, adb_first_device, adb_forward_create, adb_get_state, adb_list_forwards, adb_shell,
     probe_adbd_tcp,
 };
-use ipc::{b64_encode, load_or_create_token, SessionState};
+use ipc::{b64_encode, load_or_create_token, DeviceProfile, SessionState};
 use json::{obj, parse_json, write_escaped_str, Json};
 use xml_ui::{parse_hierarchy_xml, select_element, UiElement};
+
+fn require_serial(req: &Json) -> Result<&str, Json> {
+    match req.get_str("serial").map(str::trim) {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(obj(vec![
+            ("ok", Json::Bool(false)),
+            ("error", Json::Str("Missing required 'serial' field".into())),
+        ])),
+    }
+}
 
 fn resolve_serial(explicit: Option<&str>) -> String {
     if let Some(s) = explicit {
@@ -70,7 +80,6 @@ fn json_elements_to_vec(arr: &[Json]) -> Vec<UiElement> {
 
 fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
     let op = req.get_str("op").unwrap_or("");
-    let serial = req.get_str("serial").unwrap_or("127.0.0.1:5555");
     let token = load_or_create_token(req.get_str("token"));
 
     match op {
@@ -83,15 +92,25 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                 ("ready", Json::Bool(probe_adbd_tcp(host, port, timeout_ms))),
             ])
         }
-        "adb_state" => match adb_get_state(serial, 3000) {
-            Ok(s) => obj(vec![("ok", Json::Bool(true)), ("state", Json::Str(s))]),
-            Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
-        },
+        "adb_state" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match adb_get_state(serial, 3000) {
+                Ok(s) => obj(vec![("ok", Json::Bool(true)), ("state", Json::Str(s))]),
+                Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+            }
+        }
         "adb_devices" => match adb_devices(3000) {
             Ok(d) => obj(vec![("ok", Json::Bool(true)), ("output", Json::Str(d))]),
             Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
         },
         "adb_shell" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let cmd = req.get_str("cmd").unwrap_or("");
             let timeout_ms = req.get_i64("timeout_ms").unwrap_or(30000) as u64;
             match adb_shell(serial, cmd, timeout_ms) {
@@ -99,34 +118,49 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
         }
-        "adb_forward_list" => match adb_list_forwards(serial, 3000) {
-            Ok(list) => {
-                let items = list
-                    .into_iter()
-                    .map(|(l, r)| {
-                        obj(vec![
-                            ("local", Json::Int(l as i64)),
-                            ("remote", Json::Int(r as i64)),
-                        ])
-                    })
-                    .collect();
-                obj(vec![
-                    ("ok", Json::Bool(true)),
-                    ("forwards", Json::Arr(items)),
-                ])
-            }
-            Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
-        },
-        "adb_forward_create" => {
-            let remote = req.get_i64("remote").unwrap_or(18888) as u16;
-            match adb_forward_create(serial, remote, 5000) {
-                Ok(port) => {
-                    state.forwards.insert((serial.to_string(), remote), port);
+        "adb_forward_list" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match adb_list_forwards(serial, 3000) {
+                Ok(list) => {
+                    let items = list
+                        .into_iter()
+                        .map(|(l, r)| {
+                            obj(vec![
+                                ("local", Json::Int(l as i64)),
+                                ("remote", Json::Int(r as i64)),
+                            ])
+                        })
+                        .collect();
                     obj(vec![
                         ("ok", Json::Bool(true)),
-                        ("port", Json::Int(port as i64)),
+                        ("forwards", Json::Arr(items)),
                     ])
                 }
+                Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+            }
+        }
+        "adb_forward_create" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let remote = req.get_i64("remote").unwrap_or(18888) as u16;
+            let force_new = req.get_bool("force_new").unwrap_or(false);
+            let res = if force_new {
+                state.resolve_forward_fresh(serial, remote)
+            } else {
+                adb_forward_create(serial, remote, 5000).inspect(|&port| {
+                    state.forwards.insert((serial.to_string(), remote), port);
+                })
+            };
+            match res {
+                Ok(port) => obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("port", Json::Int(port as i64)),
+                ]),
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
         }
@@ -166,6 +200,10 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             }
         }
         "ping_helper" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let timeout_ms = req.get_i64("timeout_ms").unwrap_or(1500) as u64;
             match state.ping_helper(serial, &token, timeout_ms) {
                 Some(res) => obj(vec![("ok", Json::Bool(true)), ("ping", res)]),
@@ -173,6 +211,10 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             }
         }
         "dump_ui" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let max_el = req.get_i64("max_elements").unwrap_or(80) as usize;
             let include_ime = req.get_bool("include_ime").unwrap_or(false);
             let allow_fb = req.get_bool("allow_sparse_fallback").unwrap_or(true);
@@ -183,9 +225,24 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             }
         }
         "wait" => {
-            let mode = req.get_str("mode").unwrap_or("any");
-            let timeout_sec = req.get_f64("timeout_sec").unwrap_or(25.0);
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mode = req
+                .get_str("mode")
+                .or_else(|| req.get_str("condition"))
+                .unwrap_or("any");
             let include_ime = req.get_bool("include_ime").unwrap_or(false);
+            if mode == "settle" {
+                let idle_ms = req.get_i64("idle_ms").unwrap_or(200).clamp(1, 10_000) as u64;
+                let timeout_sec = req.get_f64("timeout_sec").unwrap_or(5.0).max(0.05);
+                return match state.wait_settle(serial, &token, idle_ms, timeout_sec, include_ime) {
+                    Ok(res) => obj(vec![("ok", Json::Bool(true)), ("result", res)]),
+                    Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+                };
+            }
+            let timeout_sec = req.get_f64("timeout_sec").unwrap_or(25.0);
             let prev_sig = req.get_str("prev_sig");
             let patterns: Vec<String> = req
                 .get("patterns")
@@ -210,7 +267,38 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
         }
+        "wait_settle" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let idle_ms = req.get_i64("idle_ms").unwrap_or(200).clamp(1, 10_000) as u64;
+            let timeout_sec = req.get_f64("timeout_sec").unwrap_or(5.0).max(0.05);
+            let include_ime = req.get_bool("include_ime").unwrap_or(false);
+            match state.wait_settle(serial, &token, idle_ms, timeout_sec, include_ime) {
+                Ok(res) => {
+                    let settled = res.get_bool("settled").unwrap_or(false);
+                    let elapsed = res.get_f64("elapsed_sec").unwrap_or(0.0);
+                    let ev_cnt = res.get_i64("event_count").unwrap_or(0);
+                    let backend = res.get_str("backend").unwrap_or("stable_poll").to_string();
+                    obj(vec![
+                        ("ok", Json::Bool(true)),
+                        ("success", Json::Bool(settled)),
+                        ("settled", Json::Bool(settled)),
+                        ("elapsed_sec", Json::Float(elapsed)),
+                        ("idle_ms", Json::Int(idle_ms as i64)),
+                        ("event_count", Json::Int(ev_cnt)),
+                        ("backend", Json::Str(backend)),
+                    ])
+                }
+                Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+            }
+        }
         "input_cmd" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let cmd_line = req.get_str("cmd_line").unwrap_or("");
             let timeout_ms = req.get_i64("timeout_ms").unwrap_or(3000) as u64;
             match state.input_daemon_exec(serial, &token, cmd_line, timeout_ms) {
@@ -219,6 +307,10 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             }
         }
         "helper_action" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let body_json = req
                 .get("body")
                 .map(Json::to_json_string)
@@ -228,6 +320,57 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                 Ok(res) => obj(vec![("ok", Json::Bool(true)), ("result", res)]),
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
+        }
+        "get_profile" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let refresh = req.get_bool("refresh").unwrap_or(false);
+            let do_probe = req.get_bool("probe").unwrap_or(true);
+            if !do_probe && !refresh {
+                return match state.get_or_load_profile(serial) {
+                    Some(prof) => obj(vec![("ok", Json::Bool(true)), ("profile", prof.to_json())]),
+                    None => obj(vec![("ok", Json::Bool(true)), ("profile", Json::Null)]),
+                };
+            }
+            match state.probe_profile(serial, &token, refresh) {
+                Ok(prof) => obj(vec![("ok", Json::Bool(true)), ("profile", prof.to_json())]),
+                Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+            }
+        }
+        "set_profile" => {
+            let serial = match require_serial(req) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let Some(prof_json) = req.get("profile") else {
+                return obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::Str("Missing 'profile' object".into())),
+                ]);
+            };
+            let mut merged = match prof_json {
+                Json::Obj(m) => m.clone(),
+                _ => {
+                    return obj(vec![
+                        ("ok", Json::Bool(false)),
+                        ("error", Json::Str("'profile' must be a JSON object".into())),
+                    ]);
+                }
+            };
+            merged
+                .entry("serial".to_string())
+                .or_insert_with(|| Json::Str(serial.to_string()));
+            let Some(mut prof) = DeviceProfile::from_json(&Json::Obj(merged)) else {
+                return obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::Str("Invalid 'profile' payload".into())),
+                ]);
+            };
+            prof.serial = serial.to_string();
+            state.set_profile(serial, prof.clone());
+            obj(vec![("ok", Json::Bool(true)), ("profile", prof.to_json())])
         }
         _ => obj(vec![
             ("ok", Json::Bool(false)),
@@ -604,5 +747,140 @@ mod tests {
         let bad_req = parse_json(r#"{"op":"nonexistent"}"#).unwrap();
         let bad_resp = handle_rpc(&mut state, &bad_req);
         assert_eq!(bad_resp.get_bool("ok"), Some(false));
+    }
+
+    #[test]
+    fn handle_rpc_rejects_missing_or_empty_serial_on_device_ops() {
+        let mut state = SessionState::default();
+        let device_ops = [
+            "adb_state",
+            "adb_shell",
+            "adb_forward_list",
+            "adb_forward_create",
+            "ping_helper",
+            "dump_ui",
+            "wait",
+            "wait_settle",
+            "input_cmd",
+            "helper_action",
+            "get_profile",
+            "set_profile",
+        ];
+        for op in device_ops {
+            for payload in [
+                format!(r#"{{"op":"{op}"}}"#),
+                format!(r#"{{"op":"{op}","serial":""}}"#),
+                format!(r#"{{"op":"{op}","serial":"   "}}"#),
+                format!(r#"{{"op":"{op}","serial":null}}"#),
+            ] {
+                let req = parse_json(&payload).unwrap();
+                let resp = handle_rpc(&mut state, &req);
+                assert_eq!(
+                    resp.get_bool("ok"),
+                    Some(false),
+                    "op {op} should fail without serial for {payload}"
+                );
+                assert_eq!(
+                    resp.get_str("error"),
+                    Some("Missing required 'serial' field"),
+                    "op {op} wrong error for {payload}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handle_rpc_allows_non_device_ops_without_serial() {
+        let mut state = SessionState::default();
+        let probe_req =
+            parse_json(r#"{"op":"probe_adbd","host":"127.0.0.1","port":1,"timeout_ms":50}"#)
+                .unwrap();
+        let probe_resp = handle_rpc(&mut state, &probe_req);
+        assert_eq!(probe_resp.get_bool("ok"), Some(true));
+        assert_eq!(probe_resp.get_bool("ready"), Some(false));
+    }
+
+    #[test]
+    fn handle_rpc_profile_isolation_per_serial() {
+        let mut state = SessionState::default();
+        let set_a = parse_json(
+            r#"{"op":"set_profile","serial":"dev-a","profile":{"fingerprint":"fp-a","sdk_level":30,"is_root":true,"screen_size":[720,1280]}}"#,
+        )
+        .unwrap();
+        let set_b = parse_json(
+            r#"{"op":"set_profile","serial":"dev-b","profile":{"fingerprint":"fp-b","sdk_level":34,"is_root":false,"screen_size":[1080,2400]}}"#,
+        )
+        .unwrap();
+        assert_eq!(handle_rpc(&mut state, &set_a).get_bool("ok"), Some(true));
+        assert_eq!(handle_rpc(&mut state, &set_b).get_bool("ok"), Some(true));
+
+        let get_a = parse_json(r#"{"op":"get_profile","serial":"dev-a","probe":false}"#).unwrap();
+        let get_b = parse_json(r#"{"op":"get_profile","serial":"dev-b","probe":false}"#).unwrap();
+        let resp_a = handle_rpc(&mut state, &get_a);
+        let resp_b = handle_rpc(&mut state, &get_b);
+        assert_eq!(
+            resp_a.get("profile").and_then(|p| p.get_str("fingerprint")),
+            Some("fp-a")
+        );
+        assert_eq!(
+            resp_b.get("profile").and_then(|p| p.get_str("fingerprint")),
+            Some("fp-b")
+        );
+        assert_eq!(
+            resp_a.get("profile").and_then(|p| p.get_bool("is_root")),
+            Some(true)
+        );
+        assert_eq!(
+            resp_b.get("profile").and_then(|p| p.get_bool("is_root")),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn handle_rpc_wait_settle_and_wait_mode_settle() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((s, _)) = listener.accept() {
+                    let mut reader = BufReader::new(s);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    reader.get_mut().write_all(b"OK 1 205 2\n").unwrap();
+                }
+            }
+        });
+
+        let mut state = SessionState::default();
+        state
+            .artemis_events_supported
+            .insert("dev-s".to_string(), false);
+        state
+            .forwards
+            .insert(("dev-s".to_string(), ipc::FAST_DUMP_PORT), port);
+
+        let r1 = handle_rpc(
+            &mut state,
+            &parse_json(r#"{"op":"wait_settle","serial":"dev-s","token":"tok","idle_ms":200,"timeout_sec":2.0}"#).unwrap(),
+        );
+        assert_eq!(r1.get_bool("ok"), Some(true));
+        assert_eq!(r1.get_bool("settled"), Some(true));
+        assert_eq!(r1.get_str("backend"), Some("fast_dump_events"));
+
+        let r2 = handle_rpc(
+            &mut state,
+            &parse_json(r#"{"op":"wait","serial":"dev-s","token":"tok","mode":"settle","idle_ms":200,"timeout_sec":2.0}"#).unwrap(),
+        );
+        assert_eq!(r2.get_bool("ok"), Some(true));
+        assert_eq!(
+            r2.get("result").and_then(|v| v.get_bool("settled")),
+            Some(true)
+        );
+
+        let _ = t.join();
     }
 }
