@@ -115,14 +115,24 @@ CODEMODE_TOOL_DEFINITION: dict[str, Any] = {
         "SDK (`phone`):\n"
         "- phone.launch(pkg) / phone.open_url(url, pkg=None) / phone.install(src)\n"
         "- phone.dump(max_elements=80) -> {foreground, element_count, elements, formatted_text}\n"
-        "- phone.click(sel) / phone.tap(x, y) / phone.fill(sel, text) / phone.type(text) / phone.append(text)\n"
+        "- phone.click(sel, expect=None, timeout=8) / phone.fill(sel, text, verify=True) — verified actions:\n"
+        "  results carry ui_changed; click(expect='Saved|Dashboard') waits for that text/id; fill reads the field\n"
+        "  back and retries once. Failures raise VerifiedActionError with .expected and .actual (real screen text).\n"
+        "- phone.tap(x, y) / phone.type(text) / phone.append(text)\n"
         "  Selectors: '#idx', '#res_id', 'id:res_id', 'btn:Text', 'edit:below:Label', 'right-of:Label', 'exact:OK'\n"
+        "- Deterministic helpers (no visual guessing):\n"
+        "  phone.device_info() -> model/sdk/locale/screen/foreground; phone.setting(key, value=None, namespace='system')\n"
+        "  phone.intent(action=None, data=None, package=None, component=None, extras={}, flags=None)\n"
+        "  phone.content_query(uri, projection=None, where=None) -> [{column: value}]\n"
+        "  phone.dismiss_popups() -> {dismissed, count}\n"
         "- phone.wait_any(patterns, timeout=10) / phone.wait_text(text, timeout=10) / phone.wait_stable(timeout=5)\n"
         "- phone.wait_for_human(reason='', until_text=None, until_gone=None, timeout=90) -> unlocks live scrcpy for human input (CAPTCHA/2FA/login), auto-locks & resumes when done (never import modules; re/json/math/time are pre-injected)\n"
         "- phone.capture(regex, selector=None, all=False) -> str | list[str]\n"
         "- phone.scroll('down'|'up'|'left'|'right') / phone.swipe(x1, y1, x2, y2) / phone.scroll_to(text) / phone.key('BACK'|'HOME'|'ENTER') / phone.hide_keyboard()\n"
         "- phone.apps() / phone.app_cards() / phone.clipboard(text=None) / phone.notifications() / phone.clean()\n"
-        "- phone.run(launch=..., open_url=..., do=[...], assert_text=...) -> dict"
+        "- phone.run(launch=..., open_url=..., do=[...], assert_text=...) -> dict\n"
+        "Stall guard: repeating the same action against an unchanged screen raises StallError (with .diff); "
+        "exclude an action deliberately with stall_guard=False."
     ),
     "inputSchema": {
         "type": "object",
@@ -148,6 +158,11 @@ CODEMODE_TOOL_DEFINITION: dict[str, Any] = {
                 "type": "boolean",
                 "default": True,
                 "description": "Force-stop opened apps and trim idle background processes after execution.",
+            },
+            "stall_guard": {
+                "type": "boolean",
+                "default": True,
+                "description": "Raise StallError when the same action repeats against an unchanged screen.",
             },
         },
         "required": ["code"],
@@ -204,17 +219,81 @@ class PhoneSandboxAPI:
         adb: AdbDevice,
         engine: AndroidEngine,
         watcher: LiveWatcher | None = None,
+        *,
+        stall_guard: bool = True,
+        stall_limit: int = 3,
     ) -> None:
         self._adb = adb
         self._engine = engine
         self._watcher = watcher
         self.opened_packages: set[str] = set()
         self.keep_interactive_on_exit: bool = False
+        self.stall_guard = stall_guard
+        self.stall_limit = max(2, int(stall_limit))
+        self._screen_history: list[str] = []
+        self._last_signature: str | None = None
+        self._last_action: str | None = None
+        self._stall_count: int = 0
+
+    def _screen_text(self) -> str:
+        try:
+            ui = self._engine.get_screen_data(max_elements=80)
+        except Exception:  # noqa: BLE001 - observation must never mask the real action
+            return ""
+        return str(ui.get("formatted_text") or "")
+
+    def _current_screen(self) -> str:
+        if self._screen_history:
+            return self._screen_history[-1]
+        return self._screen_text()
+
+    def _action_key(self, step: dict[str, Any]) -> str:
+        kind = str(step.get("type") or "")
+        target = step.get("selector") or step.get("text") or ""
+        if kind in ("tap", "swipe", "scroll"):
+            target = f"{step.get('x')},{step.get('y')},{step.get('direction') or ''}"
+        return f"{kind}:{target}"
+
+    def _observe(self, step: dict[str, Any]) -> None:
+        """Watchdog: same action + same screen signature repeated means we are stuck."""
+        kind = str(step.get("type") or "")
+        if not self.stall_guard or kind in _STALL_EXEMPT:
+            return
+        key = self._action_key(step)
+        text = self._screen_text()
+        signature = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
+        before = self._screen_history[-1] if self._screen_history else None
+        self._screen_history.append(text)
+        del self._screen_history[: max(0, len(self._screen_history) - 4)]
+
+        if signature == self._last_signature and key == self._last_action:
+            self._stall_count += 1
+        else:
+            self._stall_count = 1
+        self._last_signature, self._last_action = signature, key
+
+        if self._stall_count >= self.stall_limit:
+            raise StallError(
+                f"Stalled: {key} ran {self._stall_count}x with an unchanged screen "
+                f"(signature {signature}). Read the diff, change the target or dump the screen again.",
+                action=key,
+                signature=signature,
+                repeats=self._stall_count,
+                diff=_screen_diff(before or "", text),
+                history=[sig for sig in self._screen_history[-2:]],
+            )
 
     def _exec(self, step: dict[str, Any]) -> dict[str, Any]:
         res = self._engine.execute_action(step)
         if not res.get("success", True):
             raise RuntimeError(res.get("error") or f"Action failed: {step}")
+        self._observe(step)
+        return res
+
+    def _verified(self, step: dict[str, Any], before: str) -> dict[str, Any]:
+        res = self._exec(step)
+        after = self._current_screen()
+        res["ui_changed"] = _normalize_field_text(before) != _normalize_field_text(after)
         return res
 
     def launch(self, package_or_component: str) -> dict[str, Any]:
