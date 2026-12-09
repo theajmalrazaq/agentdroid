@@ -5,6 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import subprocess
+import sys
 import time
 
 from e2e.drivers import (
@@ -94,50 +96,71 @@ def test_t3_01(ctx: TestContext) -> None:
     requires_capabilities=("daemon_per_serial",),
 )
 def test_t3_02(ctx: TestContext) -> None:
-    from agentdroid.daemon import daemon_status, run_via_daemon, start_daemon, stop_daemon
-    from agentdroid.pipeline import PipelineSpec
-
     d_a = SimDevice(serial="sim-302-a", screen=SimScreenState(screen_name="login"))
     d_b = SimDevice(serial="sim-302-b", screen=SimScreenState(screen_name="dashboard"))
-    with SimulatedCluster([d_a, d_b]) as cl:
-        with cl.activated_env(extra={"AGENTDROID_NO_DAEMON": "0"}):
-            start_daemon(wait_sec=5.0)
-            try:
-                assert daemon_status()["running"] is True
-                s_a = PipelineSpec(
-                    serial="sim-302-a",
-                    auto_provision=False,
-                    check_crashes=False,
-                    ui_actions=[{"type": "sleep", "seconds": 0.6}],
-                )
-                s_b = PipelineSpec(
-                    serial="sim-302-b",
-                    auto_provision=False,
-                    check_crashes=False,
-                    ui_actions=[{"type": "wait_text", "text": "Dashboard", "timeout": 3.0}],
-                )
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_a = pool.submit(run_via_daemon, s_a)
-                    time.sleep(0.05)
-                    t_b0 = time.monotonic()
-                    fut_b = pool.submit(run_via_daemon, s_b)
-                    rb = fut_b.result()
-                    dt_b = time.monotonic() - t_b0
-                    ra = fut_a.result()
-                assert ra and ra.get("ok") is True and ra.get("device") == "sim-302-a", ra
-                assert rb and rb.get("ok") is True and rb.get("device") == "sim-302-b", rb
-                assert dt_b < 0.5, f"sim-302-b blocked behind sim-302-a ({dt_b:.3f}s)"
-            finally:
-                stop_daemon()
-                pid_file = cl.home_dir / ".cache" / "agentdroid" / "daemon.pid"
-                if pid_file.is_file():
-                    import os
-                    import signal
+    script = """
+import json, time
+from concurrent.futures import ThreadPoolExecutor
+from agentdroid.daemon import daemon_status, run_via_daemon, start_daemon, stop_daemon
+from agentdroid.pipeline import PipelineSpec
 
-                    try:
-                        os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
-                    except (OSError, ValueError):
-                        pass
+start_daemon(wait_sec=5.0)
+try:
+    st = daemon_status()
+    assert st["running"] is True, st
+    s_a = PipelineSpec(
+        serial="sim-302-a",
+        auto_provision=False,
+        check_crashes=False,
+        ui_actions=[{"type": "sleep", "seconds": 0.6}],
+    )
+    s_b = PipelineSpec(
+        serial="sim-302-b",
+        auto_provision=False,
+        check_crashes=False,
+        ui_actions=[{"type": "wait_text", "text": "Dashboard", "timeout": 3.0}],
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(run_via_daemon, s_a)
+        time.sleep(0.05)
+        t_b0 = time.monotonic()
+        fut_b = pool.submit(run_via_daemon, s_b)
+        rb = fut_b.result()
+        dt_b = time.monotonic() - t_b0
+        ra = fut_a.result()
+    print(json.dumps({"ra": ra, "rb": rb, "dt_b": dt_b}))
+finally:
+    stop_daemon()
+"""
+    with SimulatedCluster([d_a, d_b]) as cl:
+        env = cl.env(extra={"AGENTDROID_NO_DAEMON": "0"})
+        env["PYTHONPATH"] = f"{REPO_ROOT}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO_ROOT)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr + proc.stdout
+            out = json.loads((proc.stdout or "").strip().splitlines()[-1])
+            ra, rb, dt_b = out["ra"], out["rb"], float(out["dt_b"])
+            assert ra and ra.get("ok") is True and ra.get("device") == "sim-302-a", ra
+            assert rb and rb.get("ok") is True and rb.get("device") == "sim-302-b", rb
+            assert dt_b < 0.5, f"sim-302-b blocked behind sim-302-a ({dt_b:.3f}s)"
+        finally:
+            pid_file = cl.home_dir / ".cache" / "agentdroid" / "daemon.pid"
+            if pid_file.is_file():
+                import os
+                import signal
+
+                try:
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+                except (OSError, ValueError):
+                    pass
 
 
 @register_test(

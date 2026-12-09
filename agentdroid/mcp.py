@@ -123,6 +123,23 @@ def _extract_telemetry(
     return extracted, clean_args
 
 
+def _payload_failure(payload: Any) -> str | None:
+    """Return the error of a tool result that reports its own failure, else None.
+
+    Code Mode returns script failures as a normal JSON result (`{"ok": false}`) instead of
+    raising, so exception-only bookkeeping scores them as successful calls.
+    """
+    if not isinstance(payload, str):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("ok") is not False:
+        return None
+    return str(parsed.get("error") or "tool reported ok=false")
+
+
 def _compact_workflow_report(report: dict[str, Any]) -> dict[str, Any]:
     """Strip bulky intermediate UI dumps from MCP workflow reports (both success and failure) to save LLM tokens."""
     ok = bool(report.get("ok"))
@@ -713,11 +730,17 @@ class McpServer:
         ok = True
         err_msg: str | None = None
         try:
-            return self._dispatch_tool(name, clean_args, action_counter=action_counter)
+            payload = self._dispatch_tool(name, clean_args, action_counter=action_counter)
         except Exception as exc:
             ok = False
             err_msg = str(exc)
             raise
+        else:
+            failure = _payload_failure(payload)
+            if failure is not None:
+                ok = False
+                err_msg = failure
+            return payload
         finally:
             elapsed = max(0.0, time.monotonic() - started)
             call_entry: dict[str, Any] = {
@@ -774,6 +797,7 @@ class McpServer:
                         watch=bool(args.get("watch", False)),
                         interactive=bool(args.get("interactive", False)),
                         clean_after=bool(args.get("clean_after", not bool(self.adb.safe_mode))),
+                        stall_guard=bool(args.get("stall_guard", True)),
                     )
                 finally:
                     with self._codemode_hook_lock:

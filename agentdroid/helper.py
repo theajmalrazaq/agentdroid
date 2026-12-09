@@ -59,6 +59,13 @@ FAST_DUMP_DEX_HOST = (
 )
 FAST_DUMP_DEX_DEVICE = "/data/local/tmp/agentdroid-fast-dump.dex"
 
+_OVERLAY_PACKAGES = {
+    "com.android.systemui",
+    "com.android.inputmethod.latin",
+    "com.google.android.inputmethod.latin",
+    "com.android.inputmethod",
+}
+
 _KEYCODE_MAP = {
     "BACK": "KEYCODE_BACK",
     "HOME": "KEYCODE_HOME",
@@ -67,7 +74,49 @@ _KEYCODE_MAP = {
     "SEARCH": "KEYCODE_SEARCH",
     "DELETE": "KEYCODE_DEL",
     "TAB": "KEYCODE_TAB",
+    "FORWARD_DEL": "KEYCODE_FORWARD_DEL",
+    "ESCAPE": "KEYCODE_ESCAPE",
+    "MENU": "KEYCODE_MENU",
+    "POWER": "KEYCODE_POWER",
+    "WAKEUP": "KEYCODE_WAKEUP",
+    "SLEEP": "KEYCODE_SLEEP",
+    "VOLUME_UP": "KEYCODE_VOLUME_UP",
+    "VOLUME_DOWN": "KEYCODE_VOLUME_DOWN",
+    "VOLUME_MUTE": "KEYCODE_VOLUME_MUTE",
+    "MUTE": "KEYCODE_VOLUME_MUTE",
+    "CAMERA": "KEYCODE_CAMERA",
+    "CALL": "KEYCODE_CALL",
+    "ENDCALL": "KEYCODE_ENDCALL",
+    "MOVE_HOME": "KEYCODE_MOVE_HOME",
+    "MOVE_END": "KEYCODE_MOVE_END",
+    "MOVE_LEFT": "KEYCODE_DPAD_LEFT",
+    "MOVE_RIGHT": "KEYCODE_DPAD_RIGHT",
+    "MOVE_UP": "KEYCODE_DPAD_UP",
+    "MOVE_DOWN": "KEYCODE_DPAD_DOWN",
+    "UP": "KEYCODE_DPAD_UP",
+    "DOWN": "KEYCODE_DPAD_DOWN",
+    "LEFT": "KEYCODE_DPAD_LEFT",
+    "RIGHT": "KEYCODE_DPAD_RIGHT",
+    "CENTER": "KEYCODE_DPAD_CENTER",
+    "SELECT": "KEYCODE_DPAD_CENTER",
+    "SPACE": "KEYCODE_SPACE",
+    "NOTIFICATION": "KEYCODE_NOTIFICATION",
 }
+
+
+def resolve_keycode(name: str) -> str:
+    """Map a key alias (HOME, BACK, VOLUME_UP…) to its Android keycode, rejecting unknowns."""
+    act = re.sub(r"\s+", "", str(name or "")).upper()
+    if not act:
+        raise ValueError("key name is empty")
+    if act in _KEYCODE_MAP:
+        return _KEYCODE_MAP[act]
+    if act.startswith("KEYCODE_") and len(act) > len("KEYCODE_"):
+        return act
+    raise ValueError(
+        f"Unknown key '{name}'. Supported aliases: {', '.join(sorted(_KEYCODE_MAP))}; "
+        "or pass a canonical Android name such as KEYCODE_CAMERA."
+    )
 
 
 def _resolve_shared_token_path(serial: str | None = None) -> Path:
@@ -483,7 +532,10 @@ class AccessibilityHelperClient:
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.debug("Rust adb_forward_list fallback: %s", exc)
         res = self.adb.run_adb(["forward", "--list"], timeout=5.0)
-        for line in (res.stdout or "").splitlines():
+        stdout = getattr(res, "stdout", None)
+        if not isinstance(stdout, str):
+            return found
+        for line in stdout.splitlines():
             parts = line.split()
             if len(parts) == 3 and parts[0] == self.adb.serial:
                 local, remote = parts[1], parts[2]
@@ -510,7 +562,11 @@ class AccessibilityHelperClient:
             for cand in (inst_old, reg_old):
                 if cand is not None and cand not in old_ports:
                     old_ports.append(cand)
-            if not old_ports:
+            if "_find_existing_forward" in self.__dict__:
+                found_one = self._find_existing_forward(remote_port=remote_port)
+                if found_one is not None and found_one not in old_ports:
+                    old_ports.append(found_one)
+            else:
                 for loc in self._find_all_existing_forwards(remote_port=remote_port):
                     if loc not in old_ports:
                         old_ports.append(loc)
@@ -749,7 +805,10 @@ class AccessibilityHelperClient:
             act = re.sub(r"\s+", "", str(params.get("action", "")).upper())
             if not act:
                 return None
-            keycode = _KEYCODE_MAP.get(act, act if act.startswith("KEYCODE_") else f"KEYCODE_{act}")
+            try:
+                keycode = resolve_keycode(act)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
             resp = self._input_daemon_exec(f"key\t{keycode}", timeout=3.0)
             if resp:
                 return {"success": True, "backend": "input_daemon", "keycode": keycode}
@@ -823,6 +882,7 @@ class AccessibilityHelperClient:
                     return resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and retry_auth:
+                    exc.close()
                     self.push_token()
                     return self._http_raw(
                         method,
@@ -916,9 +976,9 @@ class AccessibilityHelperClient:
                 self._last_ping = res
                 return res
         except (OSError, urllib.error.URLError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             logger.debug("Helper /ping failed: %s", exc)
-            self._local_port = None
-            invalidate_forward_cache(self.serial, DEVICE_PORT)
             with self._http_lock:
                 self._close_http_conn()
         self._last_ping = None
@@ -928,7 +988,7 @@ class AccessibilityHelperClient:
         """Ensure the helper APK is installed, service is bound, and HTTP server answers."""
         if self.ping() is not None:
             return True
-        # ping() clears a stale cached forward port on error; refresh forward before retrying
+        # Refresh forward before retrying in case cached forward is stale
         if "ping" not in self.__dict__:
             try:
                 self._ensure_forward(remote_port=DEVICE_PORT, force_new=True)
@@ -937,27 +997,32 @@ class AccessibilityHelperClient:
         if self.ping() is not None:
             return True
         prov = self.adb.provision_silent(force=False, quiet=True)
-        self._local_port = None
-        self._input_local_port = None
-        self._fast_local_port = None
-        invalidate_forward_cache(self.serial)
         with self._http_lock:
             self._close_http_conn()
         with self._input_lock:
             self._close_input_socket()
         with self._fast_lock:
             self._close_fast_socket()
+        already_prov = isinstance(prov, dict) and prov.get("action") in (
+            "already_provisioned",
+            "already_provisioned_cached",
+        )
+        if not already_prov and "ping" not in self.__dict__:
+            try:
+                self._ensure_forward(remote_port=DEVICE_PORT, force_new=True)
+            except (OSError, RuntimeError):
+                pass
         for _ in range(5):
             if self.ping() is not None:
                 return True
             time.sleep(0.4)
-        if isinstance(prov, dict) and prov.get("action") in (
-            "already_provisioned",
-            "already_provisioned_cached",
-        ):
+        if already_prov:
             self.adb.provision_silent(force=True, quiet=True)
-            self._local_port = None
-            invalidate_forward_cache(self.serial, DEVICE_PORT)
+            if "ping" not in self.__dict__:
+                try:
+                    self._ensure_forward(remote_port=DEVICE_PORT, force_new=True)
+                except (OSError, RuntimeError):
+                    pass
             for _ in range(3):
                 if self.ping() is not None:
                     return True
@@ -995,6 +1060,8 @@ class AccessibilityHelperClient:
                     res.setdefault("backend", "helper_ipc")
                     return res
             except (OSError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
                 logger.debug("Helper /action failed for type: %s", exc)
 
         moved_end = False
@@ -1051,6 +1118,8 @@ class AccessibilityHelperClient:
                     res.setdefault("backend", "helper_ipc")
                     return res
             except (OSError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
                 logger.debug("Helper /action failed for %s: %s", cmd, exc)
 
         if c == "global":
@@ -1098,8 +1167,10 @@ class AccessibilityHelperClient:
                     self.adb.shell("input keyevent KEYCODE_ENTER")
             return {"success": True, "backend": "adb_input", "chunks": chunk_count}
         if c == "global":
-            act = str(params.get("action", "")).upper()
-            keycode = _KEYCODE_MAP.get(act, act if act.startswith("KEYCODE_") else f"KEYCODE_{act}")
+            try:
+                keycode = resolve_keycode(str(params.get("action", "")))
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
             self.adb.shell(f"input keyevent {keycode}")
             return {"success": True, "backend": "adb_input"}
         return {"success": False, "error": f"Unsupported fallback action: {cmd}"}
@@ -1212,6 +1283,13 @@ class AccessibilityHelperClient:
 
         if _ping_fast(port):
             return port
+        if not force_new:
+            try:
+                port = self._ensure_forward(remote_port=FAST_DUMP_PORT, force_new=True)
+                if _ping_fast(port):
+                    return port
+            except (OSError, RuntimeError) as exc:
+                logger.debug("FastDump forward refresh failed: %s", exc)
         if not FAST_DUMP_DEX_HOST.is_file():
             return None
         host_size = FAST_DUMP_DEX_HOST.stat().st_size
@@ -1404,6 +1482,26 @@ class AccessibilityHelperClient:
             time.sleep(min(poll_sec, rem_deadline, rem_idle))
             poll_sec = min(0.12, poll_sec * 1.5)
 
+    @staticmethod
+    def _xml_majority_package(xml_str: str) -> str | None:
+        """Package owning most positioned nodes in a hierarchy dump (skips systemui/IME)."""
+        counts: dict[str, int] = {}
+        for chunk in xml_str.split("<node ")[1:]:
+            tag = chunk.split(">", 1)[0]
+            if 'bounds="[' not in tag:
+                continue
+            match = re.search(r'package="([^"]+)"', tag)
+            if not match:
+                continue
+            pkg = match.group(1)
+            if not pkg or pkg in _OVERLAY_PACKAGES:
+                continue
+            counts[pkg] = counts.get(pkg, 0) + 1
+        if not counts:
+            return None
+        pkg, hits = max(counts.items(), key=lambda kv: kv[1])
+        return pkg if hits >= 3 else None
+
     def _dump_uiautomator_xml(self) -> str:
         if isinstance(self.adb, AdbDevice):
             fast = self._fast_dump_xml()
@@ -1558,6 +1656,8 @@ class AccessibilityHelperClient:
                     timeout=4.0,
                 )
             except (OSError, urllib.error.URLError, http.client.HTTPException, RuntimeError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
                 logger.debug("Helper /hierarchy.xml request failed: %s", exc)
                 xml_str = ""
 
@@ -1585,6 +1685,15 @@ class AccessibilityHelperClient:
         elements, non_sysui_count, has_systemui, disp_size, parse_error = self._parse_hierarchy_xml(
             xml_str, max_elements, include_ime=include_ime
         )
+        if elements:
+            xml_pkg = self._xml_majority_package(xml_str)
+            ping_pkg = str((fg or {}).get("package") or "")
+            if xml_pkg and xml_pkg != ping_pkg:
+                real = self.adb.foreground_app()
+                if str(real.get("package") or "") == xml_pkg:
+                    fg = real
+                else:
+                    fg = {"package": xml_pkg, "activity": None, "component": xml_pkg}
         self._display_size = disp_size
         if isinstance(self.adb, AdbDevice):
             self.adb.set_display_size_hint(disp_size[0], disp_size[1])

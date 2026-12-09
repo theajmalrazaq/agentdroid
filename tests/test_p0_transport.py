@@ -5,6 +5,8 @@ per-serial isolation, event-driven settle waiting, and 3-tier Unicode text input
 from __future__ import annotations
 
 import base64
+import gc
+import json
 import os
 from pathlib import Path
 import socket
@@ -15,6 +17,7 @@ import time
 from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
+import warnings
 
 from agentdroid import daemon as daemon_mod
 from agentdroid import rust_bridge
@@ -26,10 +29,12 @@ from agentdroid.adb import (
     get_profiles_dir,
     load_cached_profile,
     sanitize_serial,
+    save_cached_profile,
 )
 from agentdroid.helper import (
     DEVICE_PORT,
     FAST_DUMP_PORT,
+    INPUT_DAEMON_PORT,
     AccessibilityHelperClient,
     _FORWARD_LOCK,
     _FORWARD_REGISTRY,
@@ -346,12 +351,14 @@ class TestPerSerialIsolationAndDaemon(unittest.TestCase):
         # force_new=True removes old forward and allocates fresh tcp:0 port
         adb_a.run_adb = MagicMock(
             side_effect=[
+                MagicMock(returncode=0, stdout=f"dev-A tcp:41111 tcp:{DEVICE_PORT}\n", stderr=""),
                 MagicMock(returncode=0, stdout="", stderr=""),  # forward --remove tcp:41111
                 MagicMock(returncode=0, stdout="43333\n", stderr=""),  # forward tcp:0 tcp:18888
             ]
         )
         port_a2 = helper_a._ensure_forward(DEVICE_PORT, force_new=True)
         self.assertEqual(port_a2, 43333)
+        adb_a.run_adb.assert_any_call(["forward", "--list"], timeout=5.0)
         adb_a.run_adb.assert_any_call(["forward", "--remove", "tcp:41111"], timeout=3.0)
         adb_a.run_adb.assert_any_call(["forward", "tcp:0", f"tcp:{DEVICE_PORT}"], timeout=10.0)
 
@@ -611,6 +618,528 @@ class TestWaitSettleAndUnicodeInput(unittest.TestCase):
         res_clip = helper_clip.action("type", text="日本語テスト", append=False)
         self.assertEqual(res_clip["backend"], "adb_clipboard_paste")
         self.assertEqual(clip_shells, ["input keyevent KEYCODE_PASTE"])
+
+
+class TestM2RegressionFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_session_cache()
+        with _FORWARD_LOCK:
+            _FORWARD_REGISTRY.clear()
+
+    def tearDown(self) -> None:
+        clear_session_cache()
+        with _FORWARD_LOCK:
+            _FORWARD_REGISTRY.clear()
+
+    @staticmethod
+    def _dead_tcp_port() -> int:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+        s.close()
+        return port
+
+    def _make_forward_adb(
+        self, serial: str, dead_port: int, live_port: int, remote_port: int
+    ) -> tuple[Any, list[tuple[int, int]], list[list[str]]]:
+        forwards: list[tuple[int, int]] = [(dead_port, remote_port)]
+        adb_calls: list[list[str]] = []
+
+        def fake_run_adb(
+            args: list[str], *, timeout: float = 30.0
+        ) -> subprocess.CompletedProcess[str]:
+            del timeout
+            adb_calls.append(list(args))
+            if args == ["forward", "--list"]:
+                out = "\n".join(f"{serial} tcp:{loc} tcp:{rem}" for loc, rem in forwards)
+                return subprocess.CompletedProcess(["adb", *args], 0, stdout=out, stderr="")
+            if len(args) == 3 and args[0] == "forward" and args[1] == "--remove":
+                rem_port = int(args[2].removeprefix("tcp:"))
+                forwards[:] = [(loc, rem) for loc, rem in forwards if loc != rem_port]
+                return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+            if args == ["forward", "tcp:0", f"tcp:{remote_port}"]:
+                forwards.append((live_port, remote_port))
+                return subprocess.CompletedProcess(
+                    ["adb", *args], 0, stdout=f"{live_port}\n", stderr=""
+                )
+            return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+
+        adb: Any = AdbDevice(serial, use_rust=False)
+        adb.run_adb = MagicMock(side_effect=fake_run_adb)
+        return adb, forwards, adb_calls
+
+    def _assert_removed_before_create(
+        self, adb_calls: list[list[str]], dead_port: int, remote_port: int
+    ) -> None:
+        rm_cmd = ["forward", "--remove", f"tcp:{dead_port}"]
+        mk_cmd = ["forward", "tcp:0", f"tcp:{remote_port}"]
+        self.assertIn(rm_cmd, adb_calls)
+        self.assertIn(mk_cmd, adb_calls)
+        self.assertLess(adb_calls.index(rm_cmd), adb_calls.index(mk_cmd))
+
+    def test_force_new_recovery_removes_stale_forwards_across_all_sites(self) -> None:
+        # 1. _input_daemon_exec (INPUT_DAEMON_PORT)
+        dead_inp = self._dead_tcp_port()
+        srv_inp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_inp.bind(("127.0.0.1", 0))
+        srv_inp.listen(4)
+        live_inp = int(srv_inp.getsockname()[1])
+        stop_inp = threading.Event()
+
+        def serve_inp() -> None:
+            srv_inp.settimeout(0.1)
+            while not stop_inp.is_set():
+                try:
+                    conn, _ = srv_inp.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    f = conn.makefile("r", encoding="utf-8")
+                    for line in f:
+                        parts = line.strip().split("\t")
+                        if len(parts) >= 2 and parts[1] == "ping":
+                            conn.sendall(b"OK pong\n")
+                        else:
+                            conn.sendall(b"OK\n")
+
+        t_inp = threading.Thread(target=serve_inp, daemon=True)
+        t_inp.start()
+        try:
+            adb_inp, fw_inp, calls_inp = self._make_forward_adb(
+                "dev-inp-rec", dead_inp, live_inp, INPUT_DAEMON_PORT
+            )
+            h1 = AccessibilityHelperClient(adb_inp)
+            h1._input_local_port = dead_inp
+            with _FORWARD_LOCK:
+                _FORWARD_REGISTRY[("dev-inp-rec", INPUT_DAEMON_PORT)] = dead_inp
+            self.assertEqual(h1._input_daemon_exec("tap\t10\t20"), "OK")
+            self._assert_removed_before_create(calls_inp, dead_inp, INPUT_DAEMON_PORT)
+            self.assertNotIn((dead_inp, INPUT_DAEMON_PORT), fw_inp)
+            invalidate_forward_cache("dev-inp-rec", INPUT_DAEMON_PORT)
+            h2 = AccessibilityHelperClient(adb_inp)
+            self.assertEqual(h2._ensure_forward(INPUT_DAEMON_PORT), live_inp)
+            h1.close()
+            h2.close()
+        finally:
+            stop_inp.set()
+            srv_inp.close()
+            t_inp.join(timeout=1.0)
+
+        # 2. ensure_ready / ping (DEVICE_PORT)
+        dead_art = self._dead_tcp_port()
+        srv_art = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_art.bind(("127.0.0.1", 0))
+        srv_art.listen(4)
+        live_art = int(srv_art.getsockname()[1])
+        stop_art = threading.Event()
+
+        def serve_art() -> None:
+            srv_art.settimeout(0.1)
+            body = b'{"success":true,"authenticated":true}'
+            while not stop_art.is_set():
+                try:
+                    conn, _ = srv_art.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.recv(1024)
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                        + body
+                    )
+
+        t_art = threading.Thread(target=serve_art, daemon=True)
+        t_art.start()
+        try:
+            adb_art, fw_art, calls_art = self._make_forward_adb(
+                "dev-art-rec", dead_art, live_art, DEVICE_PORT
+            )
+            h1 = AccessibilityHelperClient(adb_art)
+            h1._local_port = dead_art
+            with _FORWARD_LOCK:
+                _FORWARD_REGISTRY[("dev-art-rec", DEVICE_PORT)] = dead_art
+            self.assertTrue(h1.ensure_ready())
+            self._assert_removed_before_create(calls_art, dead_art, DEVICE_PORT)
+            self.assertNotIn((dead_art, DEVICE_PORT), fw_art)
+            invalidate_forward_cache("dev-art-rec", DEVICE_PORT)
+            h2 = AccessibilityHelperClient(adb_art)
+            self.assertEqual(h2._ensure_forward(DEVICE_PORT), live_art)
+            h1.close()
+            h2.close()
+        finally:
+            stop_art.set()
+            srv_art.close()
+            t_art.join(timeout=1.0)
+
+        # 3 & 4. _fast_dump_xml and wait_settle (FAST_DUMP_PORT)
+        for site in ("dump", "wait_settle"):
+            dead_fd = self._dead_tcp_port()
+            srv_fd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_fd.bind(("127.0.0.1", 0))
+            srv_fd.listen(4)
+            live_fd = int(srv_fd.getsockname()[1])
+            stop_fd = threading.Event()
+
+            def serve_fd(
+                srv: socket.socket = srv_fd, stop: threading.Event = stop_fd
+            ) -> None:
+                srv.settimeout(0.1)
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        f = conn.makefile("r", encoding="utf-8")
+                        for line in f:
+                            parts = line.strip().split("\t")
+                            cmd = parts[1] if len(parts) >= 2 else ""
+                            if cmd == "ping":
+                                conn.sendall(b"OK pong\n")
+                            elif cmd == "dump":
+                                xml_bytes = b"<hierarchy><node text=\"OK\"/></hierarchy>"
+                                conn.sendall(f"OK {len(xml_bytes)}\n".encode() + xml_bytes)
+                            elif cmd == "wait_settle":
+                                conn.sendall(b"OK 1 160 2\n")
+                            else:
+                                conn.sendall(b"ERR unknown\n")
+
+            t_fd = threading.Thread(target=serve_fd, daemon=True)
+            t_fd.start()
+            try:
+                serial = f"dev-fd-{site}"
+                adb_fd, fw_fd, calls_fd = self._make_forward_adb(
+                    serial, dead_fd, live_fd, FAST_DUMP_PORT
+                )
+                h1 = AccessibilityHelperClient(adb_fd)
+                h1._fast_local_port = dead_fd
+                with _FORWARD_LOCK:
+                    _FORWARD_REGISTRY[(serial, FAST_DUMP_PORT)] = dead_fd
+                if site == "dump":
+                    xml = h1._fast_dump_xml()
+                    self.assertIn("<hierarchy>", xml)
+                else:
+                    res = h1.wait_settle(idle_ms=160, timeout_sec=1.0)
+                    self.assertTrue(res["settled"])
+                    self.assertEqual(res["backend"], "fast_dump_events")
+                self._assert_removed_before_create(calls_fd, dead_fd, FAST_DUMP_PORT)
+                self.assertNotIn((dead_fd, FAST_DUMP_PORT), fw_fd)
+                invalidate_forward_cache(serial, FAST_DUMP_PORT)
+                h2 = AccessibilityHelperClient(adb_fd)
+                self.assertEqual(h2._ensure_forward(FAST_DUMP_PORT), live_fd)
+                h1.close()
+                h2.close()
+            finally:
+                stop_fd.set()
+                srv_fd.close()
+                t_fd.join(timeout=1.0)
+
+    def test_force_new_discovers_and_removes_uncached_existing_forward(self) -> None:
+        dead_port = self._dead_tcp_port()
+        live_port = self._dead_tcp_port()
+        adb, forwards, adb_calls = self._make_forward_adb(
+            "dev-uncached-fw", dead_port, live_port, DEVICE_PORT
+        )
+        helper = AccessibilityHelperClient(adb)
+        # Neither instance nor _FORWARD_REGISTRY has dead_port yet
+        self.assertIsNone(helper._local_port)
+        port = helper._ensure_forward(DEVICE_PORT, force_new=True)
+        self.assertEqual(port, live_port)
+        self.assertIn(["forward", "--list"], adb_calls)
+        self._assert_removed_before_create(adb_calls, dead_port, DEVICE_PORT)
+        self.assertNotIn((dead_port, DEVICE_PORT), forwards)
+
+        # Second client must not pick dead_port
+        invalidate_forward_cache("dev-uncached-fw", DEVICE_PORT)
+        helper2 = AccessibilityHelperClient(adb)
+        self.assertEqual(helper2._ensure_forward(DEVICE_PORT), live_port)
+        helper.close()
+        helper2.close()
+
+    def test_ensure_ready_reprovisions_on_already_provisioned_cached(self) -> None:
+        adb = AdbDevice("dev-cached-prov", use_rust=False)
+        helper_alive = False
+        prov_forces: list[bool] = []
+        prov_actions: list[str] = []
+        orig_provision = AdbDevice.provision_silent
+
+        with patch.object(AdbDevice, "is_connected", return_value=True), patch.object(
+            AdbDevice, "is_provisioned_silent", return_value=True
+        ):
+            warm = adb.provision_silent(force=False, quiet=True)
+            self.assertEqual(warm["action"], "already_provisioned")
+
+            def wrapped_provision(
+                self_adb: AdbDevice, *, force: bool = False, quiet: bool = False
+            ) -> dict[str, Any]:
+                nonlocal helper_alive
+                prov_forces.append(force)
+                if force:
+                    clear_session_cache(self_adb.serial)
+                    helper_alive = True
+                    res: dict[str, Any] = {
+                        "provisioned": True,
+                        "action": "provisioned_inline",
+                        "serial": self_adb.serial,
+                    }
+                else:
+                    res = orig_provision(self_adb, force=False, quiet=quiet)
+                prov_actions.append(str(res.get("action") or ""))
+                return res
+
+            helper: Any = AccessibilityHelperClient(adb)
+            helper._ensure_forward = MagicMock(return_value=18888)
+            helper.ping = MagicMock(
+                side_effect=lambda: (
+                    {"success": True, "authenticated": True} if helper_alive else None
+                )
+            )
+
+            with patch.object(AdbDevice, "provision_silent", wrapped_provision), patch(
+                "time.sleep"
+            ):
+                self.assertTrue(helper.ensure_ready())
+            helper.close()
+
+        self.assertEqual(prov_forces, [False, True])
+        self.assertEqual(prov_actions, ["already_provisioned_cached", "provisioned_inline"])
+
+    def test_ensure_ready_force_reprovision_removes_previous_forward(self) -> None:
+        dead_port = self._dead_tcp_port()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        live_port = int(srv.getsockname()[1])
+        stop_ev = threading.Event()
+        helper_up = False
+
+        def serve() -> None:
+            srv.settimeout(0.1)
+            body = b'{"success":true,"authenticated":true}'
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.recv(1024)
+                    if helper_up:
+                        conn.sendall(
+                            f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                            + body
+                        )
+                    else:
+                        conn.sendall(
+                            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            next_ports = [live_port, live_port]
+            forwards: list[tuple[int, int]] = [(dead_port, DEVICE_PORT)]
+            adb_calls: list[list[str]] = []
+
+            def fake_run_adb(
+                args: list[str], *, timeout: float = 30.0
+            ) -> subprocess.CompletedProcess[str]:
+                del timeout
+                adb_calls.append(list(args))
+                if args == ["forward", "--list"]:
+                    out = "\n".join(
+                        f"dev-reprov-fw tcp:{loc} tcp:{rem}" for loc, rem in forwards
+                    )
+                    return subprocess.CompletedProcess(["adb", *args], 0, stdout=out, stderr="")
+                if len(args) == 3 and args[0] == "forward" and args[1] == "--remove":
+                    rem_p = int(args[2].removeprefix("tcp:"))
+                    forwards[:] = [(loc, rem) for loc, rem in forwards if loc != rem_p]
+                    return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+                if args == ["forward", "tcp:0", f"tcp:{DEVICE_PORT}"]:
+                    p = next_ports.pop(0)
+                    forwards.append((p, DEVICE_PORT))
+                    return subprocess.CompletedProcess(["adb", *args], 0, stdout=f"{p}\n", stderr="")
+                return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+
+            adb: Any = AdbDevice("dev-reprov-fw", use_rust=False)
+            adb.run_adb = MagicMock(side_effect=fake_run_adb)
+
+            def fake_provision(*, force: bool = False, quiet: bool = False) -> dict[str, Any]:
+                nonlocal helper_up
+                del quiet
+                if force:
+                    helper_up = True
+                    return {"provisioned": True, "action": "provisioned_inline"}
+                return {"provisioned": True, "action": "already_provisioned_cached"}
+
+            adb.provision_silent = MagicMock(side_effect=fake_provision)
+            helper = AccessibilityHelperClient(adb)
+            helper._local_port = dead_port
+            with _FORWARD_LOCK:
+                _FORWARD_REGISTRY[("dev-reprov-fw", DEVICE_PORT)] = dead_port
+
+            with patch("time.sleep"):
+                self.assertTrue(helper.ensure_ready())
+            self._assert_removed_before_create(adb_calls, dead_port, DEVICE_PORT)
+            self.assertNotIn((dead_port, DEVICE_PORT), forwards)
+            helper.close()
+        finally:
+            stop_ev.set()
+            srv.close()
+            t.join(timeout=1.0)
+
+    def test_rust_worker_close_produces_no_resource_warning(self) -> None:
+        bin_path = rust_bridge.find_rust_binary()
+        if bin_path is None:
+            self.skipTest("agentdroid-fast binary not built")
+        rust_bridge.close_all_workers()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            worker = rust_bridge.get_worker("dev-rw-clean")
+            resp = worker.call({"op": "parse_xml", "xml": "<hierarchy/>"})
+            self.assertIsNotNone(resp)
+            assert resp is not None
+            self.assertTrue(resp.get("ok"))
+            worker.close()
+            rust_bridge.close_all_workers()
+            del worker
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
+
+    def test_save_and_load_cached_profile_concurrent_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"AGENTDROID_PROFILES_DIR": td}
+        ):
+            serial = "race:5555"
+            seed = DeviceProfile(
+                serial=serial,
+                fingerprint="fp/seed/1",
+                sdk_level=34,
+                has_artemis=True,
+                has_input_daemon=True,
+                probed_at=1,
+            )
+            target = save_cached_profile(seed)
+            n_writers = 6
+            n_readers = 3
+            barrier = threading.Barrier(n_writers + n_readers)
+            errors: list[BaseException] = []
+            err_lock = threading.Lock()
+
+            def writer(wid: int) -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for step in range(30):
+                        save_cached_profile(
+                            DeviceProfile(
+                                serial=serial,
+                                fingerprint=f"fp/writer/{wid}/{step}",
+                                sdk_level=30 + ((wid + step) % 5),
+                                has_artemis=True,
+                                has_input_daemon=True,
+                                probed_at=wid * 100 + step,
+                            )
+                        )
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+
+            def reader() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for _ in range(40):
+                        raw = target.read_text(encoding="utf-8")
+                        parsed = json.loads(raw)
+                        self.assertEqual(parsed["serial"], serial)
+                        prof = load_cached_profile(serial)
+                        self.assertIsNotNone(prof)
+                        assert prof is not None
+                        self.assertEqual(prof.serial, serial)
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=writer, args=(idx,)) for idx in range(n_writers)
+            ] + [threading.Thread(target=reader) for _ in range(n_readers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+                self.assertFalse(t.is_alive())
+
+            self.assertEqual(errors, [])
+            leftovers = list(Path(td).glob("*.tmp"))
+            self.assertEqual(leftovers, [])
+            final_prof = load_cached_profile(serial)
+            self.assertIsNotNone(final_prof)
+            assert final_prof is not None
+            self.assertEqual(final_prof.serial, serial)
+            self.assertTrue(final_prof.fingerprint.startswith("fp/writer/"))
+
+    def test_force_new_removes_both_tracked_and_untracked_dual_forwards(self) -> None:
+        untracked_dead = self._dead_tcp_port()
+        tracked_dead = self._dead_tcp_port()
+        live_port = self._dead_tcp_port()
+        other_remote_port = self._dead_tcp_port()
+
+        forwards: list[tuple[int, int]] = [
+            (untracked_dead, DEVICE_PORT),
+            (tracked_dead, DEVICE_PORT),
+            (other_remote_port, INPUT_DAEMON_PORT),
+        ]
+        adb_calls: list[list[str]] = []
+
+        def fake_run_adb(
+            args: list[str], *, timeout: float = 30.0
+        ) -> subprocess.CompletedProcess[str]:
+            del timeout
+            adb_calls.append(list(args))
+            if args == ["forward", "--list"]:
+                out = "\n".join(f"dual-dev tcp:{loc} tcp:{rem}" for loc, rem in forwards)
+                return subprocess.CompletedProcess(["adb", *args], 0, stdout=out, stderr="")
+            if len(args) == 3 and args[0] == "forward" and args[1] == "--remove":
+                rem_port = int(args[2].removeprefix("tcp:"))
+                forwards[:] = [(loc, rem) for loc, rem in forwards if loc != rem_port]
+                return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+            if args == ["forward", "tcp:0", f"tcp:{DEVICE_PORT}"]:
+                forwards.append((live_port, DEVICE_PORT))
+                return subprocess.CompletedProcess(
+                    ["adb", *args], 0, stdout=f"{live_port}\n", stderr=""
+                )
+            return subprocess.CompletedProcess(["adb", *args], 0, stdout="", stderr="")
+
+        adb: Any = AdbDevice("dual-dev", use_rust=False)
+        adb.run_adb = MagicMock(side_effect=fake_run_adb)
+
+        c1 = AccessibilityHelperClient(adb)
+        c1._local_port = tracked_dead
+        with _FORWARD_LOCK:
+            _FORWARD_REGISTRY[("dual-dev", DEVICE_PORT)] = tracked_dead
+
+        new_port = c1._ensure_forward(DEVICE_PORT, force_new=True)
+        self.assertEqual(new_port, live_port)
+        self._assert_removed_before_create(adb_calls, tracked_dead, DEVICE_PORT)
+        self._assert_removed_before_create(adb_calls, untracked_dead, DEVICE_PORT)
+        self.assertNotIn((tracked_dead, DEVICE_PORT), forwards)
+        self.assertNotIn((untracked_dead, DEVICE_PORT), forwards)
+        self.assertIn((live_port, DEVICE_PORT), forwards)
+        self.assertIn((other_remote_port, INPUT_DAEMON_PORT), forwards)
+
+        # Second client must pick live_port rather than an orphaned dead port
+        invalidate_forward_cache("dual-dev", DEVICE_PORT)
+        c2 = AccessibilityHelperClient(adb)
+        self.assertEqual(c2._ensure_forward(DEVICE_PORT), live_port)
+        c1.close()
+        c2.close()
 
 
 if __name__ == "__main__":

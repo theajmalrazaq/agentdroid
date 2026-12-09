@@ -206,13 +206,22 @@ pub fn load_profile_from_dir(dir: &Path, serial: &str) -> Option<DeviceProfile> 
     }
 }
 
+static PROFILE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn save_profile_to_dir(dir: &Path, profile: &DeviceProfile) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create profiles dir: {e}"))?;
     let safe = sanitize_serial(&profile.serial);
     let path = dir.join(format!("{safe}.json"));
-    let tmp = dir.join(format!(".{safe}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, profile.to_json().to_json_string())
-        .map_err(|e| format!("write profile cache: {e}"))?;
+    let seq = PROFILE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{safe}.{}.{seq}.{nanos}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, profile.to_json().to_json_string()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write profile cache: {e}"));
+    }
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("rename profile cache: {e}")
@@ -244,6 +253,10 @@ pub fn b64_encode(input: &[u8]) -> String {
 }
 
 pub fn load_or_create_token(explicit: Option<&str>) -> String {
+    load_or_create_token_for(None, explicit)
+}
+
+pub fn load_or_create_token_for(serial: Option<&str>, explicit: Option<&str>) -> String {
     if let Some(t) = explicit {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
@@ -258,11 +271,19 @@ pub fn load_or_create_token(explicit: Option<&str>) -> String {
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let tmp = std::env::temp_dir();
+    let fname = match serial.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => format!("{}.token", sanitize_serial(s)),
+        None => "session.token".to_string(),
+    };
     let candidates = [
-        tmp.join("agentdroid/helper-token/session.token"),
-        std::path::PathBuf::from(&home).join(".cache/agentdroid/helper-token/session.token"),
-        tmp.join("artemis/helper-token/session.token"),
-        std::path::PathBuf::from(&home).join(".cache/artemis/helper-token/session.token"),
+        tmp.join("agentdroid/helper-token").join(&fname),
+        std::path::PathBuf::from(&home)
+            .join(".cache/agentdroid/helper-token")
+            .join(&fname),
+        tmp.join("artemis/helper-token").join(&fname),
+        std::path::PathBuf::from(&home)
+            .join(".cache/artemis/helper-token")
+            .join(&fname),
     ];
     for p in &candidates {
         if let Ok(content) = std::fs::read_to_string(p) {
@@ -368,6 +389,10 @@ pub struct SessionState {
     pub artemis_events_supported: BTreeMap<String, bool>,
 }
 
+fn should_use_cached_profile(live_fp: Option<&str>, cached_fp: &str) -> bool {
+    live_fp.map(str::trim) == Some(cached_fp)
+}
+
 impl SessionState {
     fn is_port_in_use_by_other(&self, serial: &str, remote_port: u16, local_port: u16) -> bool {
         self.forwards
@@ -385,7 +410,9 @@ impl SessionState {
                 if loc == rem || self.is_port_in_use_by_other(serial, rem, loc) {
                     continue;
                 }
-                self.forwards.insert((serial.to_string(), rem), loc);
+                self.forwards
+                    .entry((serial.to_string(), rem))
+                    .or_insert(loc);
             }
             if let Some(&p) = self.forwards.get(&key) {
                 return Ok(p);
@@ -397,19 +424,49 @@ impl SessionState {
     }
 
     pub fn resolve_forward_fresh(&mut self, serial: &str, remote_port: u16) -> Result<u16, String> {
-        let had_tracked = self.forwards.contains_key(&(serial.to_string(), remote_port));
-        self.invalidate_forward(serial, remote_port);
-        if !had_tracked {
-            if let Ok(list) = adb_list_forwards(serial, 1500) {
-                for (loc, rem) in list {
-                    if rem == remote_port && loc != rem && !self.is_port_in_use_by_other(serial, rem, loc)
-                    {
-                        let _ = adb_forward_remove(serial, loc, 400);
-                    }
+        self.resolve_forward_fresh_with(
+            serial,
+            remote_port,
+            &mut adb_list_forwards,
+            &mut adb_forward_remove,
+            &mut adb_forward_create,
+        )
+    }
+
+    pub(crate) fn resolve_forward_fresh_with<L, R, C>(
+        &mut self,
+        serial: &str,
+        remote_port: u16,
+        list_fn: &mut L,
+        remove_fn: &mut R,
+        create_fn: &mut C,
+    ) -> Result<u16, String>
+    where
+        L: FnMut(&str, u64) -> Result<Vec<(u16, u16)>, String>,
+        R: FnMut(&str, u16, u64) -> Result<(), String>,
+        C: FnMut(&str, u16, u64) -> Result<u16, String>,
+    {
+        let tracked = self.forwards.remove(&(serial.to_string(), remote_port));
+        let tracked_removed = tracked
+            .map(|loc| remove_fn(serial, loc, 400).is_ok())
+            .unwrap_or(false);
+        if remote_port == INPUT_DAEMON_PORT {
+            self.input_socks.remove(serial);
+        }
+        if let Ok(list) = list_fn(serial, 1500) {
+            for (loc, rem) in list {
+                if Some(loc) == tracked && tracked_removed {
+                    continue;
+                }
+                if rem == remote_port
+                    && loc != rem
+                    && !self.is_port_in_use_by_other(serial, rem, loc)
+                {
+                    let _ = remove_fn(serial, loc, 400);
                 }
             }
         }
-        let loc = adb_forward_create(serial, remote_port, 5000)?;
+        let loc = create_fn(serial, remote_port, 5000)?;
         self.forwards.insert((serial.to_string(), remote_port), loc);
         Ok(loc)
     }
@@ -444,18 +501,31 @@ impl SessionState {
         refresh: bool,
     ) -> Result<DeviceProfile, String> {
         let dir = profile_cache_dir();
+        self.probe_profile_with_shell(serial, token, refresh, &dir, &mut |s, cmd, ms| {
+            adb_shell(s, cmd, ms)
+        })
+    }
+
+    pub(crate) fn probe_profile_with_shell<F>(
+        &mut self,
+        serial: &str,
+        token: &str,
+        refresh: bool,
+        dir: &Path,
+        shell_fn: &mut F,
+    ) -> Result<DeviceProfile, String>
+    where
+        F: FnMut(&str, &str, u64) -> Result<String, String>,
+    {
         if !refresh {
             if let Some(cached) = self
                 .profiles
                 .get(serial)
                 .cloned()
-                .or_else(|| load_profile_from_dir(&dir, serial))
+                .or_else(|| load_profile_from_dir(dir, serial))
             {
-                let live_fp = adb_shell(serial, "getprop ro.build.fingerprint", 2500)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if !live_fp.is_empty() && live_fp == cached.fingerprint {
+                let live_fp = shell_fn(serial, "getprop ro.build.fingerprint", 2500).ok();
+                if should_use_cached_profile(live_fp.as_deref(), &cached.fingerprint) {
                     self.profiles.insert(serial.to_string(), cached.clone());
                     return Ok(cached);
                 }
@@ -478,7 +548,7 @@ impl SessionState {
             "printf '__DISPLAYS__=%s\\n' \"$(dumpsys display 2>/dev/null | grep -E 'DisplayDeviceInfo|mDisplayId=' | head -n 20 | tr '\\n' ';')\"; ",
             "printf '__INP_PID__=%s\\n' \"$(ps -A -o ARGS 2>/dev/null | grep -c 'com.agentdroid.InputDaemon' || true)\""
         );
-        let raw = adb_shell(serial, probe_cmd, 5000)?;
+        let raw = shell_fn(serial, probe_cmd, 5000)?;
         let mut kv: BTreeMap<String, String> = BTreeMap::new();
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -551,7 +621,7 @@ impl SessionState {
             set_text_quirks: compute_set_text_quirks(sdk_level),
             probed_at,
         };
-        let _ = save_profile_to_dir(&dir, &profile);
+        let _ = save_profile_to_dir(dir, &profile);
         self.profiles.insert(serial.to_string(), profile.clone());
         Ok(profile)
     }
@@ -1353,6 +1423,10 @@ fn parsed_to_json(backend: &str, fg: Json, parsed: &ParsedHierarchy) -> Json {
         ("formatted_text", Json::Str(parsed.formatted_text.clone())),
         ("non_sysui_count", Json::Int(parsed.non_sysui_count as i64)),
         ("has_systemui", Json::Bool(parsed.has_systemui)),
+        (
+            "hidden_behind_modal",
+            Json::Int(parsed.hidden_behind_modal as i64),
+        ),
     ])
 }
 
@@ -1742,6 +1816,301 @@ mod tests {
         let loaded = load_profile_from_dir(&dir, "127.0.0.1:5555").unwrap();
         assert_eq!(loaded, prof);
         assert!(load_profile_from_dir(&dir, "other:5555").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_profile_does_not_treat_empty_or_failed_live_fp_as_cache_hit() {
+        // 1. Unit checks for should_use_cached_profile
+        assert!(!should_use_cached_profile(None, "google/panther/14"));
+        assert!(!should_use_cached_profile(None, ""));
+        assert!(!should_use_cached_profile(Some(""), "google/panther/14"));
+        assert!(!should_use_cached_profile(
+            Some("  \n"),
+            "google/panther/14"
+        ));
+        assert!(!should_use_cached_profile(
+            Some("google/other/14"),
+            "google/panther/14"
+        ));
+        assert!(should_use_cached_profile(
+            Some(" google/panther/14 \n"),
+            "google/panther/14"
+        ));
+        assert!(should_use_cached_profile(Some(""), ""));
+
+        // 2. Integration checks via SessionState::probe_profile_with_shell (no global env mutation)
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_probe_fp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cached_prof = DeviceProfile {
+            serial: "dev-fp-test".to_string(),
+            fingerprint: "google/panther/14:cached".to_string(),
+            sdk_level: 34,
+            is_root: false,
+            has_uinput: false,
+            is_redroid: false,
+            has_artemis: true,
+            has_input_daemon: true,
+            display_ids: vec![0],
+            ime_package: None,
+            screen_size: [1080, 2400],
+            set_text_quirks: compute_set_text_quirks(34),
+            probed_at: 1700000000,
+        };
+        save_profile_to_dir(&dir, &cached_prof).unwrap();
+
+        let mut seen_cmds: Vec<String> = Vec::new();
+        let mut state = SessionState::default();
+
+        // Case A: Failed adb_shell (Err) for live_fp + failed re-probe -> must NOT return cached profile
+        let err_res = state.probe_profile_with_shell(
+            "dev-fp-test",
+            "tok",
+            false,
+            &dir,
+            &mut |_s, cmd, _ms| {
+                seen_cmds.push(cmd.to_string());
+                Err("adb disconnected".to_string())
+            },
+        );
+        assert!(err_res.is_err());
+        assert_eq!(seen_cmds.len(), 2);
+
+        // Case B: Empty live_fp ("") must NOT hit non-empty cached fingerprint, triggering full probe
+        seen_cmds.clear();
+        let p1 = state
+            .probe_profile_with_shell("dev-fp-test", "tok", false, &dir, &mut |_s, cmd, _ms| {
+                seen_cmds.push(cmd.to_string());
+                if cmd.contains("getprop ro.build.fingerprint") && !cmd.contains("__FP__=") {
+                    Ok(String::new())
+                } else {
+                    Ok("__FP__=google/panther/15:fresh\n__SDK__=35\n__UID__=2000\n__HW__=tensor\n__PROD__=panther\n__CHARS__=nosdcard\n__UINPUT__=0\n__ARTEMIS_PKG__=package:/a.apk\n__ACC_SVCS__=com.artemis.helper/.ArtemisAccessibilityService\n__ACC_ON__=1\n__IME__=null\n__WMSIZE__=Physical size: 1080x2400\n__DISPLAYS__=mDisplayId=0\n__INP_PID__=1\n".to_string())
+                }
+            })
+            .unwrap();
+        assert_eq!(p1.fingerprint, "google/panther/15:fresh");
+        assert_eq!(p1.sdk_level, 35);
+        assert_eq!(seen_cmds.len(), 2);
+
+        // Case C: Matching live_fp hits cache without running a second full probe
+        seen_cmds.clear();
+        let p2 = state
+            .probe_profile_with_shell("dev-fp-test", "tok", false, &dir, &mut |_s, cmd, _ms| {
+                seen_cmds.push(cmd.to_string());
+                Ok("google/panther/15:fresh\n".to_string())
+            })
+            .unwrap();
+        assert_eq!(p2.fingerprint, "google/panther/15:fresh");
+        assert_eq!(p2.sdk_level, 35);
+        assert_eq!(seen_cmds.len(), 1);
+        assert!(seen_cmds[0].contains("getprop ro.build.fingerprint"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_forward_fresh_removes_tracked_and_untracked_forwards_preserving_others() {
+        let mut state = SessionState::default();
+        state
+            .forwards
+            .insert(("dual-dev".to_string(), HELPER_PORT), 46001);
+        state
+            .forwards
+            .insert(("dual-dev".to_string(), INPUT_DAEMON_PORT), 46002);
+        state
+            .forwards
+            .insert(("other-dev".to_string(), HELPER_PORT), 46003);
+
+        let adb_table = std::cell::RefCell::new(vec![
+            ("dual-dev".to_string(), 46000, HELPER_PORT), // untracked stale for same (serial, remote)
+            ("dual-dev".to_string(), 46001, HELPER_PORT), // tracked stale for same (serial, remote)
+            ("dual-dev".to_string(), 46002, INPUT_DAEMON_PORT), // different remote port on same serial
+            ("dual-dev".to_string(), HELPER_PORT, HELPER_PORT), // static loc == rem
+            ("dual-dev".to_string(), 46003, HELPER_PORT), // port owned by other-dev in state.forwards
+            ("other-dev".to_string(), 46003, HELPER_PORT), // other serial
+        ]);
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+
+        let new_port = state
+            .resolve_forward_fresh_with(
+                "dual-dev",
+                HELPER_PORT,
+                &mut |serial, _ms| {
+                    events.borrow_mut().push(format!("list:{serial}"));
+                    Ok(adb_table
+                        .borrow()
+                        .iter()
+                        .filter(|(s, _, _)| s == serial)
+                        .map(|(_, loc, rem)| (*loc, *rem))
+                        .collect())
+                },
+                &mut |serial, loc, _ms| {
+                    events.borrow_mut().push(format!("remove:{serial}:{loc}"));
+                    adb_table
+                        .borrow_mut()
+                        .retain(|(s, l, _)| !(s == serial && *l == loc));
+                    Ok(())
+                },
+                &mut |serial, rem, _ms| {
+                    events.borrow_mut().push(format!("create:{serial}:{rem}"));
+                    adb_table
+                        .borrow_mut()
+                        .push((serial.to_string(), 46010, rem));
+                    Ok(46010)
+                },
+            )
+            .unwrap();
+
+        assert_eq!(new_port, 46010);
+        assert_eq!(
+            state.forwards.get(&("dual-dev".to_string(), HELPER_PORT)),
+            Some(&46010)
+        );
+        assert_eq!(
+            state
+                .forwards
+                .get(&("dual-dev".to_string(), INPUT_DAEMON_PORT)),
+            Some(&46002)
+        );
+        assert_eq!(
+            state.forwards.get(&("other-dev".to_string(), HELPER_PORT)),
+            Some(&46003)
+        );
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "remove:dual-dev:46001".to_string(),
+                "list:dual-dev".to_string(),
+                "remove:dual-dev:46000".to_string(),
+                "create:dual-dev:18888".to_string(),
+            ]
+        );
+        let final_table = adb_table.into_inner();
+        assert!(!final_table
+            .iter()
+            .any(|(s, l, _)| s == "dual-dev" && (*l == 46000 || *l == 46001)));
+        assert!(final_table
+            .iter()
+            .any(|(s, l, r)| s == "dual-dev" && *l == 46002 && *r == INPUT_DAEMON_PORT));
+        assert!(final_table
+            .iter()
+            .any(|(s, l, r)| s == "other-dev" && *l == 46003 && *r == HELPER_PORT));
+    }
+
+    #[test]
+    fn save_profile_to_dir_concurrent_writes_are_race_free() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::thread;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_profiles_concurrent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seed = DeviceProfile {
+            serial: "race:5555".to_string(),
+            fingerprint: "fp/seed/1".to_string(),
+            sdk_level: 34,
+            is_root: false,
+            has_uinput: false,
+            is_redroid: false,
+            has_artemis: true,
+            has_input_daemon: true,
+            display_ids: vec![0],
+            ime_package: None,
+            screen_size: [1080, 2400],
+            set_text_quirks: compute_set_text_quirks(34),
+            probed_at: 1,
+        };
+        save_profile_to_dir(&dir, &seed).unwrap();
+
+        let n_writers = 6usize;
+        let n_readers = 2usize;
+        let barrier = Arc::new(Barrier::new(n_writers + n_readers));
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut handles = Vec::new();
+
+        for w in 0..n_writers {
+            let b = barrier.clone();
+            let d = dir.clone();
+            let errs = errors.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..25 {
+                    let prof = DeviceProfile {
+                        serial: "race:5555".to_string(),
+                        fingerprint: format!("fp/writer/{w}/{iter}"),
+                        sdk_level: 30 + ((w + iter) as u32 % 5),
+                        is_root: false,
+                        has_uinput: false,
+                        is_redroid: false,
+                        has_artemis: true,
+                        has_input_daemon: true,
+                        display_ids: vec![0],
+                        ime_package: None,
+                        screen_size: [1080, 2400],
+                        set_text_quirks: compute_set_text_quirks(34),
+                        probed_at: (w * 100 + iter) as i64,
+                    };
+                    if let Err(e) = save_profile_to_dir(&d, &prof) {
+                        errs.lock().unwrap().push(format!("writer {w}: {e}"));
+                    }
+                }
+            }));
+        }
+
+        let target = dir.join("race_5555.json");
+        for r in 0..n_readers {
+            let b = barrier.clone();
+            let t = target.clone();
+            let errs = errors.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..40 {
+                    match std::fs::read_to_string(&t) {
+                        Ok(raw) => match parse_json(&raw) {
+                            Ok(j) => {
+                                if DeviceProfile::from_json(&j).is_none() {
+                                    errs.lock()
+                                        .unwrap()
+                                        .push(format!("reader {r}: invalid profile JSON"));
+                                }
+                            }
+                            Err(e) => errs
+                                .lock()
+                                .unwrap()
+                                .push(format!("reader {r}: parse error: {e}")),
+                        },
+                        Err(e) => errs
+                            .lock()
+                            .unwrap()
+                            .push(format!("reader {r}: read error: {e}")),
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected errors: {:?}",
+            errors.lock().unwrap()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let loaded = load_profile_from_dir(&dir, "race:5555").unwrap();
+        assert_eq!(loaded.serial, "race:5555");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

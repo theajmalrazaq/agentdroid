@@ -1,6 +1,7 @@
 //! Fast streaming Android accessibility XML parser, IME filter, and interactivity-scored selector.
 
 use crate::json::{obj, Json};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
 pub struct UiElement {
@@ -76,6 +77,8 @@ pub struct ParsedHierarchy {
     pub has_systemui: bool,
     pub display_size: [i32; 2],
     pub formatted_text: String,
+    /// Elements dropped because a dialog/popup covered them (A11y-Compressor style).
+    pub hidden_behind_modal: usize,
 }
 
 fn unescape_xml(raw: &str) -> String {
@@ -144,6 +147,19 @@ fn is_ime_node(pkg: &str, class_short: &str) -> bool {
     }
     let lower = pkg.to_ascii_lowercase();
     lower.contains("inputmethod") || lower.contains("latinime") || lower.contains("gboard")
+}
+
+/// A dialog, popup or bottom sheet: content outside it is covered and should not be read.
+fn is_modal_class(class_short: &str) -> bool {
+    let lower = class_short.to_ascii_lowercase();
+    lower.contains("dialog") || lower.contains("popupwindow") || lower.contains("bottomsheet")
+}
+
+fn center_in(bounds: &[i32; 4], center: &[i32; 2]) -> bool {
+    center[0] >= bounds[0]
+        && center[0] <= bounds[2]
+        && center[1] >= bounds[1]
+        && center[1] <= bounds[3]
 }
 
 fn extract_node_attrs(tag: &str) -> Vec<(&str, String)> {
@@ -218,6 +234,8 @@ pub fn parse_hierarchy_xml(
     let mut max_w = 0i32;
     let mut max_h = 0i32;
     let mut idx = 1usize;
+    let mut seen_keys: HashSet<(String, String, i32, i32)> = HashSet::new();
+    let mut modal_bounds: Option<[i32; 4]> = None;
 
     let mut pos = 0usize;
     let bytes = s.as_bytes();
@@ -324,6 +342,15 @@ pub fn parse_hierarchy_xml(
         if !include_ime && is_ime_node(&node_pkg, &short_cls) {
             continue;
         }
+        if is_modal_class(&short_cls) {
+            let area = (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64;
+            let best = modal_bounds
+                .map(|m| (m[2] - m[0]) as i64 * (m[3] - m[1]) as i64)
+                .unwrap_or(0);
+            if area >= best {
+                modal_bounds = Some(b);
+            }
+        }
 
         let editable = class_raw.contains("EditText") || class_raw.contains("AutoComplete");
         if text.is_empty() && desc.is_empty() && !clickable && !editable {
@@ -363,6 +390,9 @@ pub fn parse_hierarchy_xml(
 
         let cx = (b[0] + b[2]) / 2;
         let cy = (b[1] + b[3]) / 2;
+        if !seen_keys.insert((label.clone(), short_cls.clone(), cx, cy)) {
+            continue;
+        }
         if node_pkg != "com.android.systemui" {
             non_sysui_count += 1;
         }
@@ -382,14 +412,31 @@ pub fn parse_hierarchy_xml(
         idx += 1;
     }
 
-    let formatted_lines: Vec<String> = elements.iter().map(UiElement::format_line).collect();
-    let formatted_text = formatted_lines.join("\n");
-
     let display_size = if max_w > 0 && max_h > 0 {
         [max_w, max_h]
     } else {
         [1080, 2400]
     };
+
+    let mut hidden_behind_modal = 0usize;
+    if let Some(modal) = modal_bounds {
+        let display_area = display_size[0] as i64 * display_size[1] as i64;
+        let modal_area = (modal[2] - modal[0]) as i64 * (modal[3] - modal[1]) as i64;
+        if display_area > 0 && modal_area * 5 >= display_area {
+            let before = elements.len();
+            elements.retain(|el| el.systemui || center_in(&modal, &el.center));
+            hidden_behind_modal = before - elements.len();
+            if hidden_behind_modal > 0 {
+                for (pos, el) in elements.iter_mut().enumerate() {
+                    el.id = pos + 1;
+                }
+                non_sysui_count = elements.iter().filter(|el| !el.systemui).count();
+            }
+        }
+    }
+
+    let formatted_lines: Vec<String> = elements.iter().map(UiElement::format_line).collect();
+    let formatted_text = formatted_lines.join("\n");
 
     Ok(ParsedHierarchy {
         elements,
@@ -397,6 +444,7 @@ pub fn parse_hierarchy_xml(
         has_systemui,
         display_size,
         formatted_text,
+        hidden_behind_modal,
     })
 }
 
@@ -677,6 +725,47 @@ mod tests {
 
         let with_ime = parse_hierarchy_xml(xml, 80, true).unwrap();
         assert_eq!(with_ime.elements.len(), 3);
+    }
+
+    #[test]
+    fn modal_dialog_hides_covered_background_and_renumbers() {
+        let xml = r#"<hierarchy>
+            <node package="org.demo" class="android.widget.Button" text="Background" clickable="true" bounds="[0,200][400,300]" />
+            <node package="org.demo" class="android.widget.TextView" text="Logo" bounds="[300,100][700,200]" />
+            <node package="org.demo" class="android.app.Dialog" bounds="[100,700][900,1500]">
+                <node package="org.demo" class="android.widget.TextView" text="Delete?" bounds="[200,800][800,900]" />
+                <node package="org.demo" class="android.widget.Button" text="OK" clickable="true" bounds="[200,1300][800,1450]" />
+            </node>
+        </hierarchy>"#;
+        let parsed = parse_hierarchy_xml(xml, 80, false).unwrap();
+        let labels: Vec<&str> = parsed.elements.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["Delete?", "OK"]);
+        assert_eq!(parsed.hidden_behind_modal, 2);
+        assert_eq!(parsed.elements[0].id, 1);
+        assert_eq!(parsed.elements[1].id, 2);
+    }
+
+    #[test]
+    fn small_popup_does_not_hide_the_page() {
+        let xml = r#"<hierarchy>
+            <node package="org.demo" class="android.widget.Button" text="Background" clickable="true" bounds="[0,200][1000,300]" />
+            <node package="org.demo" class="android.app.Dialog" bounds="[900,900][1000,1000]">
+                <node package="org.demo" class="android.widget.TextView" text="Tip" bounds="[910,910][990,990]" />
+            </node>
+        </hierarchy>"#;
+        let parsed = parse_hierarchy_xml(xml, 80, false).unwrap();
+        assert_eq!(parsed.hidden_behind_modal, 0);
+        assert_eq!(parsed.elements.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_nodes_are_reported_once() {
+        let xml = r#"<hierarchy>
+            <node package="org.demo" class="android.widget.TextView" text="Inbox" bounds="[0,0][200,100]" />
+            <node package="org.demo" class="android.widget.TextView" text="Inbox" bounds="[0,0][200,100]" />
+        </hierarchy>"#;
+        let parsed = parse_hierarchy_xml(xml, 80, false).unwrap();
+        assert_eq!(parsed.elements.len(), 1);
     }
 
     #[test]

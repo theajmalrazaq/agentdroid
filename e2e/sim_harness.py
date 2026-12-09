@@ -591,7 +591,7 @@ class SimDevice:
             srv = cls(("127.0.0.1", 0), *args)
             setattr(self, attr, int(srv.server_address[1]))
             self._servers.append(srv)
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             self._threads.append(t)
 
@@ -1082,11 +1082,11 @@ class SimulatedCluster:
 
         self._adb_srv = _ThreadingTcpServer(("127.0.0.1", 0), _SmartSocketHandler)
         self.adb_server_port = int(self._adb_srv.server_address[1])
-        threading.Thread(target=self._adb_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self._adb_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         self._ctl_srv = _ThreadingHttpServer(("127.0.0.1", 0), _CtlHandler)
         self.ctl_port = int(self._ctl_srv.server_address[1])
-        threading.Thread(target=self._ctl_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self._ctl_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def _handle_adb_cli(self, argv: list[str]) -> dict[str, Any]:
         args = list(argv)

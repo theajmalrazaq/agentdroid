@@ -459,6 +459,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
         res = engine.helper.action("global", action=args.keycode)
         if args.json:
             print(json.dumps(res))
+        elif not res.get("success"):
+            print(f"Error: {res.get('error') or 'key action failed'}", file=sys.stderr)
         return 0 if res.get("success") else 1
 
     if act == "screenshot":
@@ -509,7 +511,13 @@ def _run_doctor_checks(serial: str | None = None) -> dict[str, Any]:
 
     helper = AccessibilityHelperClient(adb)
     helper_ping = helper.ping() if connected else None
-    input_daemon_ok = helper._input_daemon_ping() if connected else False
+    input_daemon_ok = False
+    if connected:
+        try:
+            helper._ensure_input_daemon()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Input daemon start failed: %s", exc)
+        input_daemon_ok = helper._input_daemon_ping()
     helper.close()
 
     helper_integrity = verify_bundled_helper_apk(REPO_ROOT, strict=False)
@@ -594,7 +602,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         port = input_daemon.get("port", INPUT_DAEMON_PORT)
         print(
             f"  • Input Daemon ({port}): "
-            f"{'reachable' if input_daemon.get('reachable') else 'not reachable'}"
+            f"{'reachable' if input_daemon.get('reachable') else 'not running (starts on first input action)'}"
         )
     return 0 if report["ok"] else 1
 

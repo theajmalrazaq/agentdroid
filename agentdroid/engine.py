@@ -603,6 +603,14 @@ class AndroidEngine:
         prev_sig: str | None = None,
     ) -> dict[str, Any]:
         """Adaptive non-blocking wait supporting modes: 'any', 'all', 'gone', 'stable', 'change'."""
+        # `A|B` inside one pattern is the documented alternation shorthand, but every matcher
+        # treats a pattern as a literal needle, so a piped pattern could never match.
+        patterns = [
+            part.strip()
+            for pat in patterns
+            for part in str(pat).split("|")
+            if part.strip()
+        ]
         if self._can_use_rust_wait():
             try:
                 from agentdroid import rust_bridge

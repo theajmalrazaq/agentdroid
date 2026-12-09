@@ -8,10 +8,9 @@ mod xml_ui;
 use std::io::{BufRead, BufReader, Write};
 
 use adb_wire::{
-    adb_devices, adb_first_device, adb_forward_create, adb_get_state, adb_list_forwards, adb_shell,
-    probe_adbd_tcp,
+    adb_devices, adb_first_device, adb_get_state, adb_list_forwards, adb_shell, probe_adbd_tcp,
 };
-use ipc::{b64_encode, load_or_create_token, DeviceProfile, SessionState};
+use ipc::{b64_encode, load_or_create_token, load_or_create_token_for, DeviceProfile, SessionState};
 use json::{obj, parse_json, write_escaped_str, Json};
 use xml_ui::{parse_hierarchy_xml, select_element, UiElement};
 
@@ -152,9 +151,7 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
             let res = if force_new {
                 state.resolve_forward_fresh(serial, remote)
             } else {
-                adb_forward_create(serial, remote, 5000).inspect(|&port| {
-                    state.forwards.insert((serial.to_string(), remote), port);
-                })
+                state.resolve_forward(serial, remote)
             };
             match res {
                 Ok(port) => obj(vec![
@@ -185,6 +182,10 @@ fn handle_rpc(state: &mut SessionState, req: &Json) -> Json {
                         ),
                         ("non_sysui_count", Json::Int(p.non_sysui_count as i64)),
                         ("has_systemui", Json::Bool(p.has_systemui)),
+                        (
+                            "hidden_behind_modal",
+                            Json::Int(p.hidden_behind_modal as i64),
+                        ),
                     ])
                 }
                 Err(e) => obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
@@ -422,9 +423,41 @@ fn keycode_normalize(raw: &str) -> String {
         "MOVE_END" => "KEYCODE_MOVE_END".into(),
         "PASTE" => "KEYCODE_PASTE".into(),
         "ESCAPE" => "KEYCODE_ESCAPE".into(),
+        "VOLUME_UP" => "KEYCODE_VOLUME_UP".into(),
+        "VOLUME_DOWN" => "KEYCODE_VOLUME_DOWN".into(),
+        "POWER" => "KEYCODE_POWER".into(),
+        "MENU" => "KEYCODE_MENU".into(),
         _ if up.starts_with("KEYCODE_") => up,
         _ => format!("KEYCODE_{up}"),
     }
+}
+
+fn keycode_is_known(raw: &str) -> bool {
+    let up: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if up.starts_with("KEYCODE_") {
+        return up.len() > "KEYCODE_".len();
+    }
+    matches!(
+        up.as_str(),
+        "BACK"
+            | "HOME"
+            | "RECENTS"
+            | "ENTER"
+            | "SEARCH"
+            | "DELETE"
+            | "TAB"
+            | "MOVE_END"
+            | "PASTE"
+            | "ESCAPE"
+            | "VOLUME_UP"
+            | "VOLUME_DOWN"
+            | "POWER"
+            | "MENU"
+    )
 }
 
 fn run_cli() -> i32 {
@@ -488,7 +521,7 @@ fn run_cli() -> i32 {
 
     let cmd = pos.first().map(|s| s.as_str()).unwrap_or("help");
     let serial = resolve_serial(serial_opt.as_deref());
-    let token = load_or_create_token(None);
+    let token = load_or_create_token_for(Some(&serial), None);
     let mut state = SessionState::default();
 
     match cmd {
@@ -556,12 +589,31 @@ fn run_cli() -> i32 {
             }
         }
         "key" if pos.len() >= 2 => {
+            if !keycode_is_known(&pos[1]) {
+                eprintln!(
+                    "unknown key '{}'; use BACK, HOME, RECENTS, ENTER, VOLUME_UP… or KEYCODE_<NAME>",
+                    pos[1]
+                );
+                return 2;
+            }
             let kc = keycode_normalize(&pos[1]);
-            let ok = state
+            let daemon_ok = state
                 .input_daemon_exec(&serial, &token, &format!("key\t{kc}"), 3000)
                 .is_ok();
+            let (ok, backend) = if daemon_ok {
+                (true, "input_daemon")
+            } else {
+                let st = std::process::Command::new("adb")
+                    .args(["-s", &serial, "shell", "input", "keyevent", &kc])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                (matches!(st, Ok(s) if s.success()), "adb_input")
+            };
             if as_json {
-                println!("{{\"action\":\"global\",\"keycode\":\"{kc}\",\"success\":{ok}}}");
+                println!(
+                    "{{\"action\":\"global\",\"keycode\":\"{kc}\",\"backend\":\"{backend}\",\"success\":{ok}}}"
+                );
             }
             if ok {
                 0
@@ -720,6 +772,16 @@ mod tests {
         assert_eq!(keycode_normalize("  tab "), "KEYCODE_TAB");
         assert_eq!(keycode_normalize("KEYCODE_VOLUME_UP"), "KEYCODE_VOLUME_UP");
         assert_eq!(keycode_normalize("volume_down"), "KEYCODE_VOLUME_DOWN");
+    }
+
+    #[test]
+    fn keycode_is_known_rejects_typos() {
+        assert!(keycode_is_known("home"));
+        assert!(keycode_is_known(" volume_up "));
+        assert!(keycode_is_known("KEYCODE_CAMERA"));
+        assert!(!keycode_is_known("BOGUS"));
+        assert!(!keycode_is_known("KEYCODE_"));
+        assert!(!keycode_is_known(""));
     }
 
     #[test]

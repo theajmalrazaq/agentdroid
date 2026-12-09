@@ -1,0 +1,13 @@
+{
+  "success_rate": 1.0,
+  "total_tasks": 16,
+  "passed_tasks": 16,
+  "median_tokens": 0.0,
+  "p90_tokens": 0.0,
+  "median_llm_calls": 0.0,
+  "p90_llm_calls": 0.0,
+  "median_wall_time_sec": 0.845788,
+  "p90_wall_time_sec": 1.377182,
+  "median_device_actions": 0.0,
+  "second_run_tokens_median": 0.0
+}

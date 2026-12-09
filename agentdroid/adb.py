@@ -205,10 +205,30 @@ def save_cached_profile(profile: DeviceProfile) -> Path:
     """Persist a DeviceProfile atomically to the profiles cache directory."""
     profiles_dir = get_profiles_dir()
     profiles_dir.mkdir(parents=True, exist_ok=True)
-    target = profiles_dir / f"{sanitize_serial(profile.serial)}.json"
-    tmp_path = profiles_dir / f".{sanitize_serial(profile.serial)}.{os.getpid()}.tmp"
-    tmp_path.write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
-    tmp_path.replace(target)
+    safe = sanitize_serial(profile.serial)
+    target = profiles_dir / f"{safe}.json"
+    payload = json.dumps(profile.to_dict(), indent=2)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=profiles_dir,
+            prefix=f".{safe}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(payload)
+            tmp_file.flush()
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     return target
 
 
@@ -317,6 +337,10 @@ class CrashReport:
             "native_tombstones": self.native_tombstones,
             "raw_crash_log": self.raw_crash_log[:4000] if self.raw_crash_log else "",
         }
+
+
+class DeviceNotFoundError(RuntimeError):
+    """Raised when a serial cannot be found in adb devices at all."""
 
 
 class AdbDevice:
@@ -578,6 +602,28 @@ class AdbDevice:
             logger.debug("adb get-state failed: %s", exc)
             return False
 
+    def _serial_present(self) -> bool:
+        """True when the serial could still come online (TCP target, or listed by adb devices)."""
+        if ":" in self.serial:
+            return True
+        try:
+            proc = subprocess.run(
+                [self.adb_bin, "devices"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("adb devices failed: %s", exc)
+            return True
+        for line in (proc.stdout or "").splitlines()[1:]:
+            parts = line.split()
+            if parts and parts[0] == self.serial:
+                return True
+        return False
+
     def connect(self, timeout: float = 30.0, *, force: bool = False) -> bool:
         """Connect to TCP ADB device if needed and verify online state."""
         is_mocked = any(k in self.__dict__ for k in ("is_connected", "run_adb", "shell"))
@@ -603,6 +649,9 @@ class AdbDevice:
 
         if self.is_connected():
             return _mark_connected()
+        if not self._serial_present():
+            logger.debug("adb connect skipped: serial %s is not in adb devices", self.serial)
+            return _mark_disconnected()
         try:
             subprocess.run(
                 [self.adb_bin, "start-server"],
