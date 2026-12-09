@@ -18,6 +18,7 @@ in `bench/results/` — the tables are regenerated, not hand-written. Rerun:
 
 - Device: `emulator-5554` — redroid11_x86_64, Android 11 (SDK 30), x86_64
 - Host: Linux 7.3.6-15-omarchy, x86_64, Python 3.14.10
+- Network interfaces: lo, eth0 (no Wi-Fi radio, so Wi-Fi tasks verify the settings state, not an actual radio)
 - Runs executed: 16 task results (8 tasks x 2 passes), 260 per-op samples
 
 ## Task-level suite (device/system operations)

@@ -64,6 +64,19 @@ def device_props(serial: str) -> dict[str, str]:
     return out
 
 
+def device_ifaces(serial: str) -> list[str]:
+    r = subprocess.run(
+        ["adb", "-s", serial, "shell", "ip", "-o", "link"],
+        capture_output=True, text=True, timeout=15,
+    )
+    names = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) > 1 and ":" in parts[1]:
+            names.append(parts[1].split(":")[0].split("@")[0])
+    return names
+
+
 def fmt(x: float) -> str:
     return f"{x:,.1f}"
 
@@ -85,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
 
     serial = args.serial or task_rows[0]["serial"]
     env = device_props(serial)
+    ifaces = device_ifaces(serial)
 
     cold = [r["wall_time_sec"] for r in task_rows if r["run_index"] == 1 and r["success"]]
     warm = [r["wall_time_sec"] for r in task_rows if r["run_index"] == 2 and r["success"]]
@@ -99,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     lines.append("\n## Environment\n")
     lines.append(f"- Device: `{serial}` — {env['model']}, Android {env['android']} (SDK {env['sdk']}), {env['abi']}")
     lines.append(f"- Host: {platform.system()} {platform.release()}, {platform.machine()}, Python {platform.python_version()}")
+    no_radio = "wlan0" not in ifaces
+    iface_note = " (no Wi-Fi radio, so Wi-Fi tasks verify the settings state, not an actual radio)" if no_radio else ""
+    lines.append(f"- Network interfaces: {', '.join(ifaces)}{iface_note}")
     lines.append(f"- Runs executed: {summary['total_tasks']} task results (8 tasks x 2 passes), {len(per_op_rows)} per-op samples\n")
 
     task_ids = sorted({r["task_id"] for r in task_rows})
