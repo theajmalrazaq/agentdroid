@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -1403,6 +1404,29 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("ImportError", bad["error"])
 
+    def test_codemode_marks_device_content_untrusted(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        out = execute_codemode(MagicMock(), MagicMock(), "return 1", clean_after=False)
+        self.assertTrue(out["ok"])
+        self.assertIn("untrusted data", out["content_policy"])
+
+    def test_install_blocked_in_safe_mode(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        adb = MagicMock()
+        adb.safe_mode = True
+        phone = PhoneSandboxAPI(adb, MagicMock(), stall_guard=False)
+        with self.assertRaises(RuntimeError) as ctx:
+            phone.install("fdroid:org.fossify.math")
+        self.assertIn("--safe", str(ctx.exception))
+        adb.install_apk.assert_not_called()
+
+        adb.safe_mode = False
+        adb.install_apk.return_value = MagicMock(package="org.fossify.math")
+        phone.install("fdroid:org.fossify.math")
+        adb.install_apk.assert_called_once()
+
     def test_selector_missing_numeric_index_does_not_fall_through(self) -> None:
         from agentdroid.helper import AccessibilityHelperClient, select_ui_element
 
@@ -1480,6 +1504,623 @@ class TestPerformanceAndLifecycle(unittest.TestCase):
             calls[2],
             {"type": "swipe", "x1": 100.0, "y1": 500.0, "x2": 100.0, "y2": 200.0, "duration_ms": 250},
         )
+
+    def test_codemode_fill_rejects_mismatched_readback(self) -> None:
+        from agentdroid.codemode import VerifiedActionError, execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.helper.find_element.return_value = {"text": "wrong@example.com"}
+        out = execute_codemode(
+            adb,
+            engine,
+            "phone.fill('Email', 'right@example.com')",
+            clean_after=False,
+        )
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error_kind"], "VerifiedActionError")
+        self.assertEqual(out["expected"], "right@example.com")
+        self.assertEqual(out["actual"], "wrong@example.com")
+        self.assertIn("wrong@example.com", out["error"])
+        self.assertTrue(issubclass(VerifiedActionError, RuntimeError))
+
+    def test_codemode_fill_accepts_verified_readback(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.helper.find_element.return_value = {"text": "right@example.com"}
+        out = execute_codemode(
+            adb,
+            engine,
+            "res = phone.fill('Email', 'right@example.com')\nreturn {'verified': res['verified']}",
+            clean_after=False,
+        )
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["result"]["verified"])
+
+    def test_codemode_click_expect_fails_with_actual_screen(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.get_screen_data.return_value = {"formatted_text": "[#1] Text: 'Home'"}
+        out = execute_codemode(
+            adb,
+            engine,
+            "phone.click('Save', expect='Saved|Dashboard', timeout=0.6)",
+            clean_after=False,
+        )
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error_kind"], "VerifiedActionError")
+        self.assertEqual(out["expected"], ["Saved", "Dashboard"])
+        self.assertIn("Home", out["actual"])
+
+    def test_stall_watchdog_raises_on_repeated_action(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI, StallError
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.get_screen_data.return_value = {"formatted_text": "[#1] Button: 'Refresh'"}
+        phone = PhoneSandboxAPI(adb, engine)
+        with self.assertRaises(StallError) as ctx:
+            for _ in range(3):
+                phone.tap(100, 200)
+        self.assertEqual(ctx.exception.repeats, 3)
+        self.assertEqual(ctx.exception.action, "tap:100.0,200.0")
+        self.assertEqual(ctx.exception.diff, "(screen unchanged)")
+
+    def test_stall_watchdog_can_be_disabled(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        adb = MagicMock()
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.get_screen_data.return_value = {"formatted_text": "[#1] Button: 'Refresh'"}
+        phone = PhoneSandboxAPI(adb, engine, stall_guard=False)
+        for _ in range(5):
+            phone.tap(100, 200)
+        self.assertEqual(engine.execute_action.call_count, 5)
+
+    def _screen(self, *labels: str) -> dict:
+        elements = [
+            {
+                "id": i,
+                "class": "android.widget.Button",
+                "label": label,
+                "resource_id": f"com.test:id/btn_{label.lower()}",
+                "center": [100, 100 * i],
+            }
+            for i, label in enumerate(labels, start=1)
+        ]
+        return {
+            "foreground": {"package": "com.test"},
+            "element_count": len(elements),
+            "elements": elements,
+            "formatted_text": "\n".join(
+                f"[#{el['id']}] Button: '{el['label']}'" for el in elements
+            ),
+        }
+
+    def test_dump_diff_returns_only_changed_lines(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        engine.get_screen_data.side_effect = [
+            self._screen("Save", "Cancel"),
+            self._screen("Save", "Delete"),
+        ]
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        first = phone.dump()
+        self.assertNotIn("diff", first)
+        second = phone.dump(diff=True)
+        self.assertTrue(second["diff"])
+        self.assertIn("+ [#2] Button: 'Delete'", second["formatted_text"])
+        self.assertIn("- [#2] Button: 'Cancel'", second["formatted_text"])
+        self.assertNotIn("+ [#1] Button: 'Save'", second["formatted_text"])
+        self.assertEqual([el["label"] for el in second["elements"]], ["Delete"])
+
+    def test_dump_diff_without_previous_dump_returns_full_screen(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        engine.get_screen_data.return_value = self._screen("Save")
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        out = phone.dump(diff=True)
+        self.assertNotIn("diff", out)
+        self.assertEqual(out["element_count"], 1)
+
+    def test_sig_selector_survives_renumbering(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        first = self._screen("Alpha", "Beta")
+        second = self._screen("Inserted", "Alpha", "Beta")
+        engine.get_screen_data.side_effect = [first, second, second, second, second]
+        engine.execute_action.return_value = {"success": True}
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        beta_sig = phone.dump()["elements"][1]["sig"]
+        phone.dump()  # a row inserted above Beta renumbers it from #2 to #3
+        phone.click(f"sig:{beta_sig}")
+        self.assertEqual(engine.execute_action.call_args[0][0]["selector"], "#3")
+
+    def test_unknown_sig_raises(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        engine.get_screen_data.return_value = self._screen("Alpha")
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        with self.assertRaises(ValueError):
+            phone.click("sig:does-not-exist")
+
+    def test_plain_selector_is_untouched(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        phone.click("#7")
+        self.assertEqual(engine.execute_action.call_args[0][0]["selector"], "#7")
+
+
+class TestNavigationMemory(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {"AGENTDROID_APP_CARDS_DIR": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _screen(self, text: str, labels: list[str]) -> dict:
+        return {
+            "foreground": {"package": "com.test"},
+            "element_count": len(labels),
+            "elements": [
+                {"id": i, "class": "android.widget.Button", "label": label}
+                for i, label in enumerate(labels, start=1)
+            ],
+            "formatted_text": text,
+        }
+
+    def test_record_screen_and_alias(self) -> None:
+        from agentdroid import app_cards
+
+        ui = self._screen("Save\nCancel", ["Save", "Cancel"])
+        app_cards.record_app_card(ui)
+        sig = app_cards.screen_signature("Save\nCancel")
+        self.assertIn(sig, app_cards.load_card("com.test")["screens"])
+        app_cards.name_screen("com.test", "editor", sig)
+        card = app_cards.load_card("com.test")
+        self.assertEqual(app_cards.resolve_screen(card, "EDITOR"), sig)
+        self.assertEqual(app_cards.resolve_screen(card, sig[:6]), sig)
+
+    def test_plan_route_prefers_shortest_path(self) -> None:
+        from agentdroid import app_cards
+
+        card = {
+            "screens": {"a": {}, "b": {}, "c": {}},
+            "edges": [
+                {"from": "a", "to": "b", "selector": "id:b"},
+                {"from": "b", "to": "c", "selector": "id:c"},
+                {"from": "a", "to": "c", "selector": "id:direct"},
+            ],
+        }
+        path = app_cards.plan_route(card, "a", "c")
+        self.assertEqual([step["selector"] for step in path], ["id:direct"])
+        self.assertEqual(app_cards.plan_route(card, "b", "a"), None)
+        self.assertEqual(app_cards.plan_route(card, "a", "a"), [])
+
+    def test_record_edge_deduplicates(self) -> None:
+        from agentdroid import app_cards
+
+        for _ in range(3):
+            app_cards.record_edge(
+                "com.test", "a", "b", action="click", selector="id:b", label="B"
+            )
+        self.assertEqual(len(app_cards.load_card("com.test")["edges"]), 1)
+
+    def test_goto_replays_recorded_route(self) -> None:
+        from agentdroid import app_cards
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        home_text = "Home\nOpen"
+        detail_text = "Detail\nBack"
+        home = self._screen(home_text, ["Home", "Open"])
+        detail = self._screen(detail_text, ["Detail", "Back"])
+        app_cards.record_app_card(detail)
+        sig_home = app_cards.screen_signature(home_text)
+        sig_detail = app_cards.screen_signature(detail_text)
+        app_cards.name_screen("com.test", "detail", sig_detail)
+        app_cards.record_edge(
+            "com.test", sig_home, sig_detail, action="click", selector="id:com.test:id/open"
+        )
+
+        engine = MagicMock()
+        engine.execute_action.return_value = {"success": True}
+        engine.get_screen_data.side_effect = lambda **_: (
+            detail if engine.execute_action.called else home
+        )
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        out = phone.goto("detail")
+        self.assertEqual(out["screen_sig"], sig_detail)
+        self.assertEqual([step["selector"] for step in out["steps"]], ["id:com.test:id/open"])
+
+    def test_goto_reports_drift(self) -> None:
+        from agentdroid import app_cards
+        from agentdroid.codemode import NavigationError, PhoneSandboxAPI
+
+        home_text = "Home\nOpen"
+        detail = self._screen("Detail\nBack", ["Detail", "Back"])
+        wrong = self._screen("Error\nRetry", ["Error", "Retry"])
+        app_cards.record_app_card(detail)
+        sig_home = app_cards.screen_signature(home_text)
+        sig_detail = app_cards.screen_signature("Detail\nBack")
+        app_cards.name_screen("com.test", "detail", sig_detail)
+        app_cards.record_edge(
+            "com.test", sig_home, sig_detail, action="click", selector="id:com.test:id/open"
+        )
+
+        engine = MagicMock()
+        home = self._screen(home_text, ["Home", "Open"])
+        engine.get_screen_data.side_effect = [home, home, wrong, wrong, wrong, wrong]
+        engine.execute_action.return_value = {"success": True}
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        with self.assertRaises(NavigationError):
+            phone.goto("detail")
+
+    def test_unknown_route_lists_known_names(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = MagicMock()
+        engine.get_screen_data.return_value = self._screen("Home", ["Home"])
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        with self.assertRaises(ValueError) as ctx:
+            phone.goto("missing")
+        self.assertIn("Known routes", str(ctx.exception))
+
+
+class TestSkillCompiler(unittest.TestCase):
+    class FakeEngine:
+        def __init__(self, screens: list[tuple[str, list[str]]]) -> None:
+            self.screens = screens
+            self.index = 0
+            self.advance = True
+            self.actions: list[dict] = []
+
+        def get_screen_data(
+            self, max_elements: int = 80, include_ime: bool = False, include_systemui: bool = False
+        ) -> dict:
+            text, labels = self.screens[self.index]
+            return {
+                "foreground": {"package": "com.test"},
+                "element_count": len(labels),
+                "elements": [
+                    {"id": i, "class": "android.widget.Button", "label": label}
+                    for i, label in enumerate(labels, start=1)
+                ],
+                "formatted_text": text,
+            }
+
+        def execute_action(self, step: dict) -> dict:
+            self.actions.append(dict(step))
+            if step.get("type") == "click" and self.advance and self.index < len(self.screens) - 1:
+                self.index += 1
+            return {
+                "success": True,
+                "matched_element": {"resource_id": "com.test:id/next", "label": "Open"},
+            }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {"AGENTDROID_APP_CARDS_DIR": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _record_send_flow(self):
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        engine = self.FakeEngine([
+            ("Home\nOpen", ["Home", "Open"]),
+            ("Message\nSend", ["Message", "Send"]),
+            ("Sent", ["Sent"]),
+        ])
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        phone.dump()
+        phone.click("#2")
+        phone.type("hello")
+        phone.click("#2")
+        return phone, engine
+
+    def test_save_skill_extracts_params_and_steps(self) -> None:
+        phone, _ = self._record_send_flow()
+        saved = phone.save_skill("send", params={"message": "hello"})
+        self.assertEqual(saved["skill"], "send")
+        self.assertEqual(saved["package"], "com.test")
+        self.assertEqual(saved["steps"], 3)
+        self.assertEqual(saved["params"], ["message"])
+
+        from agentdroid import app_cards
+        skill = app_cards.load_skill("com.test", "send")
+        self.assertEqual(skill["steps"][0]["selector"], "id:com.test:id/next")
+        self.assertEqual(skill["steps"][1]["text"], "{message}")
+        self.assertTrue(skill["steps"][0]["expect_after"])
+
+    def test_play_skill_replays_with_new_param_value(self) -> None:
+        phone, engine = self._record_send_flow()
+        phone.save_skill("send", params={"message": "hello"})
+        engine.index = 0
+        engine.actions.clear()
+
+        out = phone.play_skill("send", message="world")
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["steps"], 3)
+        self.assertIn({"type": "type", "text": "world"}, engine.actions)
+        self.assertEqual(engine.actions[0]["selector"], "id:com.test:id/next")
+        self.assertEqual(engine.index, 2)
+        self.assertEqual(phone.skills()[0]["uses"], 1)
+
+    def test_play_skill_reports_drift_at_step(self) -> None:
+        phone, engine = self._record_send_flow()
+        phone.save_skill("send", params={"message": "hello"})
+        engine.index = 0
+        engine.advance = False
+
+        out = phone.play_skill("send", message="world")
+        self.assertEqual(out["status"], "drift")
+        self.assertEqual(out["step"], 1)
+        self.assertEqual(out["reason"], "screen_changed_differently")
+
+    def test_play_skill_blocked_on_wrong_start_screen(self) -> None:
+        phone, engine = self._record_send_flow()
+        phone.save_skill("send", params={"message": "hello"})
+        engine.index = 2
+
+        out = phone.play_skill("send", message="world")
+        self.assertEqual(out["status"], "blocked")
+        self.assertEqual(out["step"], 0)
+        self.assertIn("manually", out["hint"])
+
+    def test_play_skill_requires_declared_params(self) -> None:
+        phone, _ = self._record_send_flow()
+        phone.save_skill("send", params={"message": "hello"})
+        with self.assertRaises(ValueError) as ctx:
+            phone.play_skill("send")
+        self.assertIn("message", str(ctx.exception))
+
+    def test_unknown_skill_lists_known_names(self) -> None:
+        phone, _ = self._record_send_flow()
+        phone.save_skill("send", params={"message": "hello"})
+        with self.assertRaises(ValueError) as ctx:
+            phone.play_skill("missing")
+        self.assertIn("send", str(ctx.exception))
+
+    def test_play_skill_rebinds_step_after_app_update(self) -> None:
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        class RebindingEngine(self.FakeEngine):
+            def __init__(self) -> None:
+                super().__init__(
+                    [("Home\nOpen", ["Home", "Open"]), ("Detail\nBack", ["Detail", "Back"])]
+                )
+                self.rids = {
+                    "Home": "com.test:id/home",
+                    "Open": "com.test:id/next",
+                    "Detail": "com.test:id/detail",
+                    "Back": "com.test:id/back",
+                }
+                self.updated = False
+
+            def get_screen_data(
+                self, max_elements: int = 80, include_ime: bool = False, include_systemui: bool = False
+            ) -> dict:
+                ui = super().get_screen_data(max_elements, include_ime, include_systemui)
+                for el in ui["elements"]:
+                    rid = self.rids[el["label"]]
+                    if self.updated and rid == "com.test:id/next":
+                        rid = "com.test:id/proceed"
+                    el["resource_id"] = rid
+                return ui
+
+            def execute_action(self, step: dict) -> dict:
+                self.actions.append(dict(step))
+                known = {
+                    f"id:{self.rids[label]}" for _, labels in self.screens for label in labels
+                }
+                if self.updated:
+                    known = {s.replace("/next", "/proceed") for s in known}
+                selector = str(step.get("selector") or "")
+                if not selector.startswith(("#", "sig:")) and selector not in known:
+                    return {"success": False, "error": f"no element {selector}"}
+                if step.get("type") == "click" and self.index < len(self.screens) - 1:
+                    self.index += 1
+                return {
+                    "success": True,
+                    "matched_element": {"resource_id": "com.test:id/next", "label": "Open"},
+                }
+
+        engine = RebindingEngine()
+        phone = PhoneSandboxAPI(MagicMock(), engine, stall_guard=False)
+        phone.dump()
+        phone.click("#2")
+        phone.save_skill("open")
+        engine.index = 0
+        engine.updated = True
+        engine.actions.clear()
+
+        out = phone.play_skill("open")
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["steps"], 1)
+        self.assertEqual(out["rebinds"][0]["to"], "id:com.test:id/proceed")
+        self.assertEqual(engine.actions[0]["selector"], "id:com.test:id/next")
+        self.assertEqual(engine.actions[1]["selector"], "id:com.test:id/proceed")
+
+
+class TestDeviceOps(unittest.TestCase):
+    class FakeAdb:
+        serial = "127.0.0.1:5555"
+
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        def shell(self, cmd: str, timeout: float | None = None) -> str:
+            self.commands.append(cmd)
+            if cmd.startswith("settings get system screen_off_timeout"):
+                return "30000\n"
+            if cmd.startswith("settings get system unset_key"):
+                return "null\n"
+            if cmd.startswith("settings delete"):
+                return ""
+            if cmd.startswith("settings put"):
+                return ""
+            if cmd.startswith("getprop ro.product.model"):
+                return "Pixel 9\n"
+            if cmd.startswith("getprop ro.build.version.sdk"):
+                return "36\n"
+            if cmd.startswith("wm size"):
+                return "Physical size: 1080x2400\n"
+            if cmd.startswith("wm density"):
+                return "Physical density: 420\n"
+            if cmd.startswith("content query"):
+                return (
+                    "Row: 0 _id=1, address=+923001234567, body=Hello, there, date=1700000000\n"
+                    "Row: 1 _id=2, address=+923009999999, body=Done, date=1700000100\n"
+                )
+            if "am start" in cmd:
+                return "Starting: Intent { act=android.intent.action.VIEW }\nStatus: ok\nActivity: com.android.settings/.Settings\n"
+            return ""
+
+        def get_display_size(self) -> tuple[int, int]:
+            return (1080, 2400)
+
+        def foreground_app(self) -> str:
+            return "com.android.settings"
+
+        def probe_profile(self):
+            return type("P", (), {"fingerprint": "fp", "is_root": False, "is_redroid": False, "ime_package": "ime", "sdk_level": 36})()
+
+    def test_device_info(self) -> None:
+        from agentdroid import deviceops
+
+        info = deviceops.device_info(self.FakeAdb())
+        self.assertEqual(info["model"], "Pixel 9")
+        self.assertEqual(info["sdk_level"], 36)
+        self.assertEqual(info["screen_size"], [1080, 2400])
+        self.assertEqual(info["density_dpi"], 420)
+        self.assertEqual(info["foreground"], "com.android.settings")
+
+    def test_settings_read_write_and_delete(self) -> None:
+        from agentdroid import deviceops
+
+        adb = self.FakeAdb()
+        self.assertEqual(deviceops.get_setting(adb, "screen_off_timeout"), "30000")
+        self.assertIsNone(deviceops.get_setting(adb, "unset_key"))
+        res = deviceops.set_setting(adb, "screen_off_timeout", 60000)
+        self.assertTrue(res["success"])
+        self.assertIn("settings put system screen_off_timeout 60000", adb.commands)
+        deviceops.set_setting(adb, "screen_off_timeout", None)
+        self.assertIn("settings delete system screen_off_timeout", adb.commands)
+        with self.assertRaises(ValueError):
+            deviceops.get_setting(adb, "x", namespace="bogus")
+
+    def test_intent_is_shell_quoted(self) -> None:
+        from agentdroid import deviceops
+
+        adb = self.FakeAdb()
+        res = deviceops.start_intent(adb, "android.intent.action.VIEW", data="https://x.test/a b", extras={"n": 2, "flag": True})
+        self.assertTrue(res["success"])
+        cmd = adb.commands[-1]
+        self.assertIn("'https://x.test/a b'", cmd)
+        self.assertIn("--ei n 2", cmd)
+        self.assertIn("--ez flag true", cmd)
+        self.assertEqual(res["resolved_component"], "com.android.settings/.Settings")
+        with self.assertRaises(ValueError):
+            deviceops.start_intent(adb)
+
+    def test_content_query_parses_rows_with_commas(self) -> None:
+        from agentdroid import deviceops
+
+        rows = deviceops.content_query(self.FakeAdb(), "content://sms/inbox", projection=["_id", "body"])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["body"], "Hello, there")
+        self.assertEqual(rows[0]["address"], "+923001234567")
+        self.assertEqual(rows[1]["_id"], "2")
+        with self.assertRaises(ValueError):
+            deviceops.content_query(self.FakeAdb(), "sms/inbox")
+
+
+class TestDeviceErrorsAndForeground(unittest.TestCase):
+    def test_resolve_keycode_maps_aliases_and_rejects_unknown(self) -> None:
+        from agentdroid.helper import resolve_keycode
+
+        self.assertEqual(resolve_keycode("back"), "KEYCODE_BACK")
+        self.assertEqual(resolve_keycode(" volume_up "), "KEYCODE_VOLUME_UP")
+        self.assertEqual(resolve_keycode("KEYCODE_CAMERA"), "KEYCODE_CAMERA")
+        with self.assertRaises(ValueError):
+            resolve_keycode("BOGUS")
+
+    def test_global_action_rejects_unknown_key(self) -> None:
+        from agentdroid.helper import AccessibilityHelperClient
+
+        client = AccessibilityHelperClient(MagicMock())
+        out = client.action("global", action="NOPE")
+        self.assertFalse(out["success"])
+        self.assertIn("Unknown key", out["error"])
+
+    def test_connect_fails_fast_for_absent_serial(self) -> None:
+        import time
+
+        adb = AdbDevice(serial="definitely-absent")
+        with (
+            patch.object(AdbDevice, "is_connected", return_value=False),
+            patch.object(AdbDevice, "_serial_present", return_value=False),
+        ):
+            started = time.monotonic()
+            self.assertFalse(adb.connect(timeout=5.0))
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_codemode_reports_missing_device(self) -> None:
+        from agentdroid.codemode import execute_codemode
+
+        adb = MagicMock()
+        adb.serial = "ghost-1"
+        adb.connect.return_value = False
+        out = execute_codemode(adb, MagicMock(), "return 1", clean_after=False)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error_kind"], "DeviceNotFoundError")
+        self.assertIn("ghost-1", out["error"])
+
+    def test_phone_dump_raises_when_device_missing(self) -> None:
+        from agentdroid.adb import DeviceNotFoundError
+        from agentdroid.codemode import PhoneSandboxAPI
+
+        adb = MagicMock()
+        adb.serial = "ghost-2"
+        adb.is_connected.return_value = False
+        phone = PhoneSandboxAPI(adb, MagicMock(), stall_guard=False)
+        with self.assertRaises(DeviceNotFoundError):
+            phone.dump()
+
+    def test_xml_majority_package_ignores_systemui(self) -> None:
+        from agentdroid.helper import AccessibilityHelperClient
+
+        xml = (
+            '<hierarchy rotation="0">'
+            '<node package="com.android.systemui" bounds="[0,0][1080,2340]" text="" />'
+            '<node package="com.android.systemui" bounds="[0,0][1080,60]" text="" />'
+            '<node package="com.android.settings" bounds="[0,60][1080,400]" text="Settings" />'
+            '<node package="com.android.settings" bounds="[0,400][1080,700]" text="Network" />'
+            '<node package="com.android.settings" bounds="[0,700][1080,900]" text="Battery" />'
+            "</hierarchy>"
+        )
+        self.assertEqual(
+            AccessibilityHelperClient._xml_majority_package(xml), "com.android.settings"
+        )
+        self.assertIsNone(AccessibilityHelperClient._xml_majority_package("<hierarchy></hierarchy>"))
 
 
 if __name__ == "__main__":

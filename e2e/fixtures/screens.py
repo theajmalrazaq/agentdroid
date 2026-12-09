@@ -47,10 +47,10 @@ def _node_xml(
         f'text={sax.quoteattr(text)}',
         f'content-desc={sax.quoteattr(desc)}',
         f'resource-id={sax.quoteattr(res_id)}',
-        f'clickable={"true" if clickable else "false"}',
+        f'clickable="{"true" if clickable else "false"}"',
         'enabled="true"',
-        f'focusable={"true" if (clickable or editable) else "false"}',
-        f'password={"true" if password else "false"}',
+        f'focusable="{"true" if (clickable or editable) else "false"}"',
+        f'password="{"true" if password else "false"}"',
         f'bounds={sax.quoteattr(bounds)}',
     ]
     if children:

@@ -366,7 +366,7 @@ def test_t4_10(ctx: TestContext) -> None:
             json.dumps(
                 [
                     {"task_id": "ok_1", "code": "phone.dump(); return {'ok': True}"},
-                    {"task_id": "ok_2", "code": "phone.click('#next_btn'); return {'ok': True}"},
+                    {"task_id": "ok_2", "code": "phone.click('#next_btn'); phone.click('#back_login'); return {'ok': True}"},
                     {"task_id": "fail_1", "code": "raise RuntimeError('expect mismatch')"},
                     {"task_id": "fail_2", "code": "raise ValueError('timeout')"},
                 ]

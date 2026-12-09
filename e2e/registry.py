@@ -170,6 +170,21 @@ def _has_kwarg(mod_name: str, cls_name: str, method_name: str, kwarg: str) -> bo
         return False
 
 
+def _first_param_name(mod_name: str, cls_name: str, method_name: str) -> str | None:
+    try:
+        mod = importlib.import_module(mod_name)
+        cls = getattr(mod, cls_name, None)
+        if cls is None:
+            return None
+        fn = getattr(cls, method_name, None)
+        if fn is None:
+            return None
+        params = [p for p in inspect.signature(fn).parameters if p != "self"]
+        return params[0] if params else None
+    except (ImportError, ValueError, TypeError):
+        return None
+
+
 def _module_has_symbol(mod_name: str, symbol: str) -> bool:
     try:
         mod = importlib.import_module(mod_name)
@@ -219,14 +234,25 @@ def probe_capability(cap: str) -> bool:
         and "set_text_quirks"
         in (Path(REPO_ROOT / "agentdroid" / "helper.py").read_text(encoding="utf-8", errors="ignore")),
         # M3: Deterministic helpers, verified actions, StallError, stable refs, diff, modal compression, injection guard
-        "deterministic_helpers": lambda: _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "intent")
-        and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "setting")
-        and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "device_info")
-        and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "content_query")
-        and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "dismiss_popups"),
-        "verified_actions": lambda: _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "click", "expect")
-        and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "fill", "verify"),
-        "stall_error": lambda: _module_has_symbol("agentdroid.codemode", "StallError"),
+        "deterministic_helpers": lambda: (
+            _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "intent")
+            and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "setting")
+            and _first_param_name("agentdroid.codemode", "PhoneSandboxAPI", "setting") == "namespace"
+            and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "device_info")
+            and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "content_query")
+            and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "content_query", "sort")
+            and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "dismiss_popups")
+            and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "dismiss_popups", "max_attempts")
+        ),
+        "verified_actions": lambda: (
+            _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "click", "expect")
+            and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "fill", "verify")
+            and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "fill", "submit")
+        ),
+        "stall_error": lambda: (
+            _module_has_symbol("agentdroid.codemode", "StallError")
+            and _has_kwarg("agentdroid.codemode", "StallError", "__init__", "last_diffs")
+        ),
         "dump_diff_compact": lambda: _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "dump", "diff")
         and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "dump", "compact"),
         "modal_compression": lambda: "AlertDialog"
@@ -240,7 +266,10 @@ def probe_capability(cap: str) -> bool:
         # M4: App Cards 2.0, goto, skill compiler, REBASE subtree_diff
         "app_cards_v2": lambda: _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "learn_tip")
         and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "save_shortcut"),
-        "goto": lambda: _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "goto"),
+        "goto": lambda: (
+            _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "goto")
+            and _has_kwarg("agentdroid.codemode", "PhoneSandboxAPI", "goto", "package")
+        ),
         "skill_compiler": lambda: _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "compile_skill")
         and _has_attr("agentdroid.codemode", "PhoneSandboxAPI", "replay_skill"),
         "subtree_diff": lambda: _check_rust_op_supported("subtree_diff"),

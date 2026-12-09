@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import re
 import shlex
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 _SETTINGS_NAMESPACES = frozenset({"system", "secure", "global", "user", "all"})
 _ROW_RE = re.compile(r"^Row:\s*\d+\s*(.*)$")
@@ -156,7 +157,7 @@ def start_intent(
         "package": package,
         "component": component,
     }
-    m = re.search(r"Component:\s*(\S+)", out)
+    m = re.search(r"(?:Component|Activity):\s*(\S+)", out)
     if m:
         result["resolved_component"] = m.group(1)
     return result

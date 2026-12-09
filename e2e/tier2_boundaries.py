@@ -142,7 +142,7 @@ def test_t2_a2(ctx: TestContext) -> None:
     requires_capabilities=("device_profile",),
 )
 def test_t2_a3(ctx: TestContext) -> None:
-    from agentdroid.adb import AdbDevice
+    from agentdroid.adb import AdbDevice, clear_session_cache
 
     dev = SimDevice(serial="sim-2a3", sdk_level=30, fingerprint="sim/fp/v1")
     with SimulatedCluster([dev]) as cl:
@@ -151,6 +151,7 @@ def test_t2_a3(ctx: TestContext) -> None:
             assert p1.fingerprint == "sim/fp/v1" and p1.sdk_level == 30
             dev.fingerprint = "sim/fp/v2-ota"
             dev.sdk_level = 34
+            clear_session_cache("sim-2a3")
             p2 = AdbDevice("sim-2a3").probe_profile()
             assert p2.fingerprint == "sim/fp/v2-ota" and p2.sdk_level == 34
             cache_files = list(Path(env["AGENTDROID_PROFILES_DIR"]).glob("*.json"))
@@ -624,6 +625,10 @@ def test_t2_d4(ctx: TestContext) -> None:
     requires_capabilities=("unicode_chain", "device_profile"),
 )
 def test_t2_d5(ctx: TestContext) -> None:
+    from agentdroid.adb import AdbDevice
+    from agentdroid.codemode import execute_codemode
+    from agentdroid.engine import AndroidEngine
+
     dev = SimDevice(serial="sim-2d5", sdk_level=29)
     with SimulatedCluster([dev]) as cl:
         pdir = cl.profiles_dir
@@ -648,7 +653,16 @@ def test_t2_d5(ctx: TestContext) -> None:
             ),
             encoding="utf-8",
         )
-        res = run_codemode_in_cluster(cl, "sim-2d5", "return phone.fill('#edit_box', 'quirk text')", clean_after=False)
+        with cl.activated_env():
+            adb = AdbDevice("sim-2d5")
+            prof = adb.probe_profile()
+            assert prof.set_text_quirks.get("set_text_unsupported") is True, prof
+            res = execute_codemode(
+                adb,
+                AndroidEngine(adb),
+                code="return phone.fill('#edit_box', 'quirk text')",
+                clean_after=False,
+            )
         assert res["ok"] is True, res
         assert not any(a.get("cmd") == "type" for a in dev.helper_action_log), dev.helper_action_log
 

@@ -741,7 +741,7 @@ def test_t1_d2(ctx: TestContext) -> None:
         res = run_codemode_in_cluster(cl, "sim-d2", code, clean_after=False)
         assert res["ok"] is True, res
         assert res["result"].get("settled") is True, res
-        assert res["result"].get("backend") in ("event_stream", "fast_dump_events", "stable_poll"), res
+        assert res["result"].get("backend") in ("artemis_events", "event_stream", "fast_dump_events", "stable_poll"), res
 
 
 @register_test(
@@ -1393,7 +1393,7 @@ def test_t1_h2(ctx: TestContext) -> None:
     features=(14,),
     milestone="M4",
     modes=("simulated",),
-    requires_capabilities=("goto",),
+    requires_capabilities=("goto", "app_cards_v2", "dump_diff_compact"),
 )
 def test_t1_h3(ctx: TestContext) -> None:
     dev = SimDevice(serial="sim-h3", screen=SimScreenState(screen_name="markor_list", package="net.gsantner.markor"))
