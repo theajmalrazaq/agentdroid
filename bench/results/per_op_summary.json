@@ -1,0 +1,111 @@
+{
+  "serial": "emulator-5554",
+  "reps": 20,
+  "summary": {
+    "adb:back": {
+      "n": 20,
+      "ms_p50": 643.1,
+      "ms_p90": 674.9,
+      "ms_mean": 642.0,
+      "payload_chars_p50": 0,
+      "est_tokens_p50": 0
+    },
+    "adb:launch": {
+      "n": 20,
+      "ms_p50": 29.7,
+      "ms_p90": 32.9,
+      "ms_mean": 33.5,
+      "payload_chars_p50": 0,
+      "est_tokens_p50": 0
+    },
+    "adb:observe": {
+      "n": 20,
+      "ms_p50": 236.9,
+      "ms_p90": 278.5,
+      "ms_mean": 245.2,
+      "payload_chars_p50": 0,
+      "est_tokens_p50": 0
+    },
+    "adb:tap": {
+      "n": 20,
+      "ms_p50": 646.7,
+      "ms_p90": 669.4,
+      "ms_mean": 650.0,
+      "payload_chars_p50": 0,
+      "est_tokens_p50": 0
+    },
+    "agentdroid:back": {
+      "n": 20,
+      "ms_p50": 190.8,
+      "ms_p90": 241.7,
+      "ms_mean": 178.3,
+      "payload_chars_p50": 1,
+      "est_tokens_p50": 0
+    },
+    "agentdroid:launch": {
+      "n": 20,
+      "ms_p50": 47.6,
+      "ms_p90": 80.3,
+      "ms_mean": 60.0,
+      "payload_chars_p50": 1,
+      "est_tokens_p50": 0
+    },
+    "agentdroid:observe": {
+      "n": 20,
+      "ms_p50": 61.1,
+      "ms_p90": 137.3,
+      "ms_mean": 88.0,
+      "payload_chars_p50": 2259,
+      "est_tokens_p50": 565
+    },
+    "agentdroid:tap": {
+      "n": 20,
+      "ms_p50": 153.2,
+      "ms_p90": 200.5,
+      "ms_mean": 140.3,
+      "payload_chars_p50": 1,
+      "est_tokens_p50": 0
+    },
+    "agentdroid-batch:batch(4 actions)": {
+      "n": 20,
+      "ms_p50": 456.1,
+      "ms_p90": 1287.3,
+      "ms_mean": 621.1,
+      "payload_chars_p50": 16,
+      "est_tokens_p50": 4
+    },
+    "mobile_mcp:back": {
+      "n": 20,
+      "ms_p50": 5210.5,
+      "ms_p90": 5240.4,
+      "ms_mean": 5211.7,
+      "payload_chars_p50": 289,
+      "est_tokens_p50": 72
+    },
+    "mobile_mcp:launch": {
+      "n": 20,
+      "ms_p50": 115.2,
+      "ms_p90": 124.7,
+      "ms_mean": 114.4,
+      "payload_chars_p50": 33,
+      "est_tokens_p50": 8
+    },
+    "mobile_mcp:observe": {
+      "n": 20,
+      "ms_p50": 5809.6,
+      "ms_p90": 5857.2,
+      "ms_mean": 5817.7,
+      "payload_chars_p50": 54652,
+      "est_tokens_p50": 13663
+    },
+    "mobile_mcp:tap": {
+      "n": 20,
+      "ms_p50": 5176.1,
+      "ms_p90": 5204.9,
+      "ms_mean": 5175.9,
+      "payload_chars_p50": 236,
+      "est_tokens_p50": 59
+    }
+  },
+  "rows_file": "bench/results/per_op.jsonl"
+}
